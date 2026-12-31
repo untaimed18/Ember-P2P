@@ -995,6 +995,11 @@ pub(in crate::network) async fn resume_incomplete_downloads(
                         // be in the folder that is away: it waits, as below.
                         let left_as = if finished_away {
                             control.pause();
+                            // A finish clears it; without one it is why
+                            // Resume must look first.
+                            let code = ed2k::transfer::TransferFailureCode::FinishedFolderOffline;
+                            transfer.failure_code = Some(code.as_code().to_string());
+                            transfer.failure_reason = Some(code.message().to_string());
                             TransferStatus::Stopped
                         } else {
                             transfer.status.clone()
@@ -1156,14 +1161,15 @@ pub(in crate::network) async fn resume_incomplete_downloads(
                 // It may have finished onto a drive that is not there now.
                 // Started over it would download the file again, so it waits
                 // Stopped with its progress on record, and the next start with
-                // the drive back finds the file.
+                // the drive back finds the file. Resume looks for it before it
+                // starts anything (`commands::transfers::may_be_finished`).
                 if finished_away {
                     warn!(
                         "Restored download {} has no part files, and the folder for finished files cannot \
                          be reached; keeping it Stopped",
                         transfer.id
                     );
-                    let code = ed2k::transfer::TransferFailureCode::PartFolderOffline;
+                    let code = ed2k::transfer::TransferFailureCode::FinishedFolderOffline;
                     transfer.status = TransferStatus::Stopped;
                     transfer.failure_code = Some(code.as_code().to_string());
                     transfer.failure_reason = Some(code.message().to_string());

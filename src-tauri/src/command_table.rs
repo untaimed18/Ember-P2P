@@ -115,6 +115,7 @@ ember_macros::command_table! {
     commands::sharing::get_unshared_downloads_folder,
     commands::sharing::share_downloads_folder,
     commands::sharing::get_online_only_count,
+    commands::sharing::get_cloud_files_to_ask_about,
     commands::sharing::get_sharing_held_back,
     commands::sharing::resume_normal_sharing,
     commands::sharing::get_file_media_metadata,

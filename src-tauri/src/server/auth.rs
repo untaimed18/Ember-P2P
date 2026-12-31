@@ -712,6 +712,17 @@ mod tests {
 
     const IP: IpAddr = IpAddr::V4(std::net::Ipv4Addr::new(192, 0, 2, 7));
 
+    /// Date the wrong passwords counted so far to this moment. The first wait is
+    /// a second, counted from when a check starts, and a busy computer takes
+    /// longer than that over the check itself.
+    fn as_if_just_now(auth: &Auth) {
+        let mut state = auth.state.lock();
+        let State { failures, session_failures, .. } = &mut *state;
+        for failures in failures.values_mut().chain(session_failures.values_mut()) {
+            failures.last = Instant::now();
+        }
+    }
+
     /// One IPv6 connection has a /64 to choose its address from, so a new
     /// address in it does not start the count again.
     #[test]
@@ -728,6 +739,7 @@ mod tests {
         for last in 1..=FREE_FAILURES as u16 {
             assert_eq!(auth.log_in(in_net(last), "nope"), Err(Refusal::Wrong));
         }
+        as_if_just_now(&auth);
         assert!(matches!(auth.log_in(in_net(99), "long enough"), Err(Refusal::Wait(_))));
         assert!(auth.log_in(next_net, "long enough").is_ok(), "the next network is not held up");
         let _ = std::fs::remove_dir_all(dir);
@@ -750,6 +762,7 @@ mod tests {
         let refused: Vec<Refusal> = tries.into_iter().map(|t| t.join().unwrap().unwrap_err()).collect();
         let checked = refused.iter().filter(|r| **r == Refusal::Wrong).count();
         assert!(checked <= FREE_FAILURES as usize, "only {FREE_FAILURES} free tries, at once or not; {checked} were checked");
+        as_if_just_now(&auth);
         assert!(matches!(auth.log_in(IP, "long enough"), Err(Refusal::Wait(_))));
         let _ = std::fs::remove_dir_all(dir);
     }
@@ -806,6 +819,7 @@ mod tests {
         for _ in 0..FREE_FAILURES {
             assert_eq!(auth.change_password(elsewhere, "nope", "longer still", Some(&session)), Err(Refusal::Wrong));
         }
+        as_if_just_now(&auth);
         assert!(matches!(
             auth.change_password(elsewhere, "even longer", "longer still", Some(&session)),
             Err(Refusal::Wait(_))
@@ -1041,6 +1055,7 @@ mod tests {
         for _ in 0..FREE_FAILURES {
             assert_eq!(auth.log_in(IP, "nope"), Err(Refusal::Wrong));
         }
+        as_if_just_now(&auth);
         assert!(matches!(auth.log_in(IP, "long enough"), Err(Refusal::Wait(_))), "even the right one waits");
         let other = IpAddr::V4(std::net::Ipv4Addr::new(192, 0, 2, 8));
         assert!(auth.log_in(other, "long enough").is_ok(), "another address is not held up");
@@ -1105,6 +1120,7 @@ mod tests {
         for i in 0..FREE_FAILURES {
             assert_eq!(auth.confirm_password(address(100 + i), "nope", Some(&session)), Err(Refusal::Wrong));
         }
+        as_if_just_now(&auth);
         assert!(matches!(auth.confirm_password(address(200), "long enough", Some(&session)), Err(Refusal::Wait(_))));
         assert!(matches!(
             auth.change_password(address(201), "long enough", "even longer", Some(&session)),

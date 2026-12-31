@@ -11,6 +11,7 @@
     getUnsharedDownloadsFolder,
     shareDownloadsFolder,
     getOnlineOnlyCount,
+    getCloudFilesToAskAbout,
     getSharingHeldBack,
     resumeNormalSharing,
     reloadSharedFiles,
@@ -145,8 +146,8 @@
   import { inertBackground, inertDuringOutro, menuKeydown, trapTabKey } from '$lib/a11y';
   import { ctxMenuPosition, ctxSubmenuPlacement, resolveSubmenuPlacement } from '$lib/actions/ctxMenu';
   import { hoverSubmenus } from '$lib/hoverSubmenus';
-  import { appSettings } from '$lib/stores/settings';
-  import { openWebService } from '$lib/api/settings';
+  import { appSettings, setAppSettings } from '$lib/stores/settings';
+  import { openWebService, patchSettings } from '$lib/api/settings';
   import { serviceAvailableFor } from '$lib/webServices';
   import { BP_SM, MQ_MAX_LG } from '$lib/layoutBreakpoints';
   import { createMaxWaitDebounce } from '$lib/debounce';
@@ -208,6 +209,9 @@
   let unsharedDownloads: string | null = $state(null);
   let sharingDownloads = $state(false);
   let onlineOnlyCount = $state(0);
+  /** Files synced by OneDrive or its like, waiting for the user's word. */
+  let cloudFilesToAsk = $state(0);
+  let answeringCloud = $state(false);
   let sharingHeldBack = $state(false);
   let resumingSharing = $state(false);
   let error: string | null = $state(null);
@@ -1355,6 +1359,7 @@
       getUnsharedDownloadsFolder().catch(() => undefined),
       getOnlineOnlyCount().catch(() => undefined),
       getPartlySharedFolders().catch(() => undefined),
+      getCloudFilesToAskAbout().catch(() => undefined),
     ]);
     // On its own: at a start it waits for the whole catalog, and must not hold
     // up the list.
@@ -1375,7 +1380,7 @@
       }
     }, 5000);
     try {
-      const [newFolders, snapshot, isScanning, newPriorities, newScanTruncated, newAggregateStats, newUnapproved, newFileCategories, newUnsharedDownloads, newOnlineOnly, newPartlyShared] = await work;
+      const [newFolders, snapshot, isScanning, newPriorities, newScanTruncated, newAggregateStats, newUnapproved, newFileCategories, newUnsharedDownloads, newOnlineOnly, newPartlyShared, newCloudFiles] = await work;
       if (!mounted || gen !== loadGen) return;
       folders = newFolders;
       if (newFileCategories && !sameFileCategories(fileCategories, newFileCategories)) {
@@ -1399,6 +1404,8 @@
       if (newUnsharedDownloads !== undefined) {
         unsharedDownloads = newUnsharedDownloads === dismissedDownloadsFolder() ? null : newUnsharedDownloads;
       }
+      // Not a count from before an answer that is being saved.
+      if (newCloudFiles !== undefined && !answeringCloud) cloudFilesToAsk = newCloudFiles;
       if (newOnlineOnly !== undefined) onlineOnlyCount = newOnlineOnly === dismissedOnlineOnly() ? 0 : newOnlineOnly;
       if (newAggregateStats !== undefined) aggregateStats = newAggregateStats;
       initialLoadDone = true;
@@ -4694,6 +4701,47 @@
     }
   }
 
+  /** Share the files OneDrive or its like syncs in shared folders, or leave
+   *  them out for good, as Settings can change. */
+  async function answerCloudFiles(share: boolean) {
+    if (answeringCloud) return;
+    answeringCloud = true;
+    try {
+      setAppSettings((await patchSettings({ share_cloud_files: share })).settings);
+      cloudFilesToAsk = 0;
+      if (share) toastSuccess(m.library_onedrive_shared_toast());
+      else toastInfo(m.library_onedrive_left_out_toast());
+    } catch (e: unknown) {
+      toastError(m.error_sharing_onedrive_choice_failed({ detail: toErr(e) }));
+    } finally {
+      answeringCloud = false;
+    }
+  }
+
+  // Folders emberd's config closes, named until dismissed; another one, or one
+  // fewer, is said again.
+  const UNOPENED_DISMISSED_KEY = 'library-unopened-shares-dismissed';
+  let dismissedUnopened = $state(readDismissedUnopened());
+  let unopenedShares = $derived(isServer ? ($appSettings?.unopened_shares ?? []).map((share) => share.folder) : []);
+  let unopenedShown = $derived(unopenedShares.length > 0 && unopenedShares.join('\n') !== dismissedUnopened);
+
+  function readDismissedUnopened(): string {
+    try {
+      return localStorage.getItem(UNOPENED_DISMISSED_KEY) ?? '';
+    } catch {
+      return '';
+    }
+  }
+
+  function dismissUnopened() {
+    dismissedUnopened = unopenedShares.join('\n');
+    try {
+      localStorage.setItem(UNOPENED_DISMISSED_KEY, dismissedUnopened);
+    } catch {
+      // Shown again next time, then.
+    }
+  }
+
   function dismissOnlineOnly() {
     try {
       localStorage.setItem(ONLINE_ONLY_DISMISSED_KEY, String(onlineOnlyCount));
@@ -6678,6 +6726,30 @@
         <span class="scan-text">{m.library_downloads_unshared({ path: unsharedDownloads })}</span>
         <button class="scan-btn resume-btn" onclick={handleShareDownloads} disabled={sharingDownloads}>{m.library_downloads_share()}</button>
         <button class="scan-btn" onclick={dismissUnsharedDownloads}>{m.common_dismiss()}</button>
+      </div>
+    {/if}
+    <!-- Not by the count alone, which can be from just before the answer. -->
+    {#if cloudFilesToAsk > 0 && $appSettings?.share_cloud_files == null}
+      <div class="scan-banner scan-warning" role="status">
+        <span class="scan-text">{plural(cloudFilesToAsk, {
+          one: () => m.library_onedrive_question_one({ count: formatNumber(cloudFilesToAsk) }),
+          oneShowsCount: true,
+          other: () => m.library_onedrive_question_other({ count: formatNumber(cloudFilesToAsk) }),
+        })}</span>
+        <button class="scan-btn resume-btn" onclick={() => void answerCloudFiles(true)} disabled={answeringCloud}>{m.library_onedrive_share()}</button>
+        <button class="scan-btn" onclick={() => void answerCloudFiles(false)} disabled={answeringCloud}>{m.library_onedrive_leave_out()}</button>
+      </div>
+    {/if}
+    {#if unopenedShown}
+      <div class="scan-banner scan-warning" role="status">
+        <span class="scan-text">{plural(unopenedShares.length, {
+          one: () => m.library_unopened_shares_one({ folder: unopenedShares[0] }),
+          other: () => m.library_unopened_shares_other({
+            count: formatNumber(unopenedShares.length),
+            folders: unopenedShares.slice(0, 3).join(', ') + (unopenedShares.length > 3 ? ', …' : ''),
+          }),
+        })}</span>
+        <button class="scan-btn" onclick={dismissUnopened}>{m.common_dismiss()}</button>
       </div>
     {/if}
     {#if onlineOnlyCount > 0}

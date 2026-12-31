@@ -1643,6 +1643,8 @@ transfer_failure_codes! {
         "Another program is using the download folder; Ember tries again by itself";
     PartFolderOffline => "part_folder_offline",
         "The drive holding this download's progress is not connected; Resume starts it over";
+    FinishedFolderOffline => "finished_folder_offline",
+        "The folder for finished files was not connected, and this download may be finished in it; connect it and restart Ember";
     PartFilesRemoved => "part_files_removed",
         "This download's part files were removed; Resume starts it over";
     EmberPinCorrupt => "ember_pin_corrupt",
@@ -2010,8 +2012,9 @@ mod tests {
 
         // The variants the classifier cannot reach are assigned directly: two
         // by the database loader for a corrupt persisted pin, one by the
-        // command layer when the network channel is gone, and one by the
-        // startup restore for a download whose part files were removed. Named
+        // command layer when the network channel is gone, and two by the
+        // startup restore, for a download whose part files were removed and
+        // one that may have finished onto a drive that is away. Named
         // here so a variant added without a producer is visible rather than
         // assumed.
         let assigned_elsewhere = [
@@ -2019,6 +2022,7 @@ mod tests {
             C::AichPinCorrupt,
             C::NetworkChannelUnavailable,
             C::PartFilesRemoved,
+            C::FinishedFolderOffline,
         ];
         // Windows alone raises sharing violations.
         let windows_only = [C::DownloadFolderBusy];

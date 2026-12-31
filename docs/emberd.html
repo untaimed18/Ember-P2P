@@ -277,6 +277,7 @@ browse_under = ["/srv/media"]</code></pre>
       <li><strong>The download folder</strong> is the config&rsquo;s alone. It is where files from strangers are written, so a browser cannot move it.</li>
       <li><strong>Shared folders</strong> listed under <code>shared</code> are always shared; to stop sharing one, take it out of the config.</li>
       <li><strong><code>browse_under</code></strong> names the folders the web interface may look inside. From there you can share more folders and unshare them again, add a channel library, and import from an eMule or aMule folder. Nothing outside them can be reached from the browser, whatever a page sends. Without <code>browse_under</code>, the web interface shares only what <code>shared</code> names.</li>
+      <li><strong>Folders the config does not open</strong>, from the desktop app that had this data before or from a restored backup, are kept but not shared, and the Library page names them. Open one in the config and it is shared again from the next start, as it was.</li>
     </ul>
     <p>Folders have to be full paths, outside the data folder, and outside system and private folders: no folder on the way to one may be named <code>etc</code>, <code>usr</code>, <code>bin</code>, <code>var</code>, <code>tmp</code>, <code>temp</code>, <code>proc</code>, <code>.ssh</code>, <code>.config</code>, <code>AppData</code> or the like, except the folders leading to the home folder. These are the desktop app&rsquo;s own rules, checked at start, so a folder they refuse stops emberd with its name in the log.</p>
 

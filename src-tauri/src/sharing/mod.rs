@@ -1,3 +1,4 @@
+pub mod cloud;
 pub mod disk;
 pub mod feed_downloads;
 pub mod feed_files;

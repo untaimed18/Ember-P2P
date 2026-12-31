@@ -271,6 +271,11 @@ fn completed_download_friends_only(
     }
 }
 
+/// Whether the Library offers a file of eD2K hash `hash` to everyone.
+async fn index_offers(local_index: &RwLock<LocalIndex>, hash: &str) -> bool {
+    local_index.read().await.get_by_hash(hash).is_some_and(FileInfo::is_public_listable)
+}
+
 /// Give a restored download whose finished copy was not its file back the
 /// paused, stopped or insufficient `status` it had, where a normal restore
 /// puts such a row, unless the user changed it while the copy was checked.
@@ -1043,7 +1048,31 @@ pub(in crate::network) async fn on_download_event(
                         shared_ed2k: false,
                         shared_ember: false,
                     };
-                    let shared_file = {
+                    // In a synced folder it is left out like the rest of it
+                    // until the user has said (`sharing::cloud`): not listed,
+                    // nor offered, and there once they share those.
+                    let synced = {
+                        let path = shared_file.path.clone();
+                        let shared = settings.shared_folders.clone();
+                        let finished = settings.download_folders().finished().dir;
+                        tokio::task::spawn_blocking(move || {
+                            let mut roots = shared.clone();
+                            roots.push(finished.to_string_lossy().into_owned());
+                            let held = !crate::sharing::cloud::held_among(vec![path.clone()], &roots).is_empty();
+                            // For the Library to ask about, before a scan has
+                            // counted it.
+                            let root = shared.iter().find(|root| crate::security::path_within_dir(&path, root));
+                            if let Some(root) = root.filter(|_| held && crate::sharing::cloud::asking()) {
+                                crate::sharing::cloud::note_left_out(root, 1, true);
+                            }
+                            held
+                        })
+                        .await
+                        .unwrap_or(false)
+                    };
+                    let shared_file = if synced {
+                        FileInfo { shared: false, ..shared_file }
+                    } else {
                         let mut index = local_index.write().await;
                         // Clean up the old reconstructed-default row
                         // only when it is an on-disk orphan carrying
@@ -1124,7 +1153,7 @@ pub(in crate::network) async fn on_download_event(
                     let never_shared = crate::sharing::never_shared::is_never_shared(&shared_file.name);
                     // Its parts were public, once known.met was read, so who
                     // asks for it is not guessing.
-                    if never_shared
+                    if (never_shared || synced)
                         && completed_shared
                         && !completed_friends_only
                         && known_files.is_authoritative()
@@ -1132,7 +1161,12 @@ pub(in crate::network) async fn on_download_event(
                     {
                         crate::sharing::never_shared::note_stopped([fh]);
                     }
-                    if !completed_shared || completed_friends_only || never_shared {
+                    // And of one left out here, unless another copy is offered.
+                    if !completed_shared
+                        || completed_friends_only
+                        || never_shared
+                        || (synced && !index_offers(local_index, &shared_file.hash).await)
+                    {
                         let kad_id = md4_bytes_to_kad_id(&fh);
                         state.publish_manager.remove_file(&kad_id);
                         state.source_publish_acks.remove(&kad_id);

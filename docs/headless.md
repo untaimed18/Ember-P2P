@@ -501,9 +501,12 @@ a folder gets approved:
 - **The download folder, `browse_under` and the shared folders the config
   names change only in the config.** The pages show them as set there and offer
   no way to remove them.
-- **What the config no longer opens is let go at the next start:** a folder
-  shared from the page, or kept for a channel library, that `browse_under` does
-  not cover any more, and any a restored backup brings along.
+- **What the config does not open is not shared, and not forgotten:** a folder
+  shared from the page, in the desktop app that had this data before, or by a
+  restored backup, or kept for a channel library, that neither `shared` nor
+  `browse_under` covers. The Library page names the shared ones. Open one in the
+  config and it is shared again from the next start, as it was; the desktop app
+  shares them again too. A folder taken out of `shared` itself is unshared.
 - **Deleting is for good,** so the pages delete only files in the download
   folder, unless `allow_delete` is set.
 - **An empty download folder that held unfinished downloads stops the start.**

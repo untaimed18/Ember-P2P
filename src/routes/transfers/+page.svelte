@@ -3258,6 +3258,13 @@
     return t.status === 'paused' || t.status === 'stopped' || t.status === 'insufficient';
   }
 
+  /** Stopped at a start for a reason the row has to give, or it just says
+   *  Stopped: its part files are gone, or it may be finished on a drive that
+   *  was away. */
+  function waitsWithReason(t: Transfer): boolean {
+    return t.failure_code === 'part_files_removed' || t.failure_code === 'finished_folder_offline';
+  }
+
   /** Waiting for the drive with its progress. Resume starts it over in the
    *  current download folder, as its status text says. */
   function isHeldForDrive(t: Transfer): boolean {
@@ -6044,9 +6051,12 @@
           ? m.transfers_dl_tooltip_queued_reason({ reason: health })
           : m.transfers_dl_tooltip_queued_base();
       }
-      case 'paused': return m.transfers_dl_tooltip_paused();
+      case 'paused':
+        return waitsWithReason(t)
+          ? transferFailureReasonText(t.failure_reason, t.failure_code)
+          : m.transfers_dl_tooltip_paused();
       case 'stopped':
-        return t.failure_code === 'part_files_removed'
+        return waitsWithReason(t)
           ? transferFailureReasonText(t.failure_reason, t.failure_code)
           : m.transfers_dl_tooltip_stopped();
       case 'verifying': return m.transfers_dl_tooltip_verifying();
@@ -7116,7 +7126,7 @@
                         tooltip so the user can distinguish transient from
                         terminal failures without opening the context menu.
                       -->
-                      {#if (t.status === 'failed' || t.failure_code === 'part_files_removed') && (t.failure_reason || t.failure_code)}
+                      {#if (t.status === 'failed' || waitsWithReason(t)) && (t.failure_reason || t.failure_code)}
                         <span class="failure-hint" title={failureContextTooltip(t)}>{transferFailureReasonText(t.failure_reason, t.failure_code)}</span>
                       {:else if t.health !== 'healthy' && (t.health_reason || t.health_code)}
                         {@const health = transferHealthReasonText(t.health_reason, t.health_code, t.failure_code)}

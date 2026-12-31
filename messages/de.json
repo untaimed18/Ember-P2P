@@ -5741,5 +5741,19 @@
   "feeds_items_never_shared_one": "{name} bleibt in diesem Feed, wird aber nicht veröffentlicht, weil der Dateityp laut Einstellungen nie freigegeben wird.",
   "feeds_items_never_shared_other": "{count} Dateien, darunter {name}, bleiben in diesem Feed, werden aber nicht veröffentlicht, weil ihre Dateitypen laut Einstellungen nie freigegeben werden.",
   "feeds_publish_ask_never_shared_one": "{name} wird nicht veröffentlicht, weil der Dateityp laut Einstellungen nie freigegeben wird. In Ihrer eigenen Kopie des Feeds bleibt die Datei erhalten.",
-  "feeds_publish_ask_never_shared_other": "{count} Dateien, darunter {name}, werden nicht veröffentlicht, weil ihre Dateitypen laut Einstellungen nie freigegeben werden. In Ihrer eigenen Kopie des Feeds bleiben sie erhalten."
+  "feeds_publish_ask_never_shared_other": "{count} Dateien, darunter {name}, werden nicht veröffentlicht, weil ihre Dateitypen laut Einstellungen nie freigegeben werden. In Ihrer eigenen Kopie des Feeds bleiben sie erhalten.",
+  "transfers_failure_reason_finished_folder_offline": "Der Ordner für fertige Dateien war beim Start von Ember nicht verbunden, und dieser Download liegt dort vielleicht schon fertig. Verbinden Sie das Laufwerk und starten Sie Ember neu. Wenn es das Laufwerk nicht mehr gibt, brechen Sie diesen Download ab und fügen Sie ihn erneut hinzu.",
+  "error_transfers_finished_folder_away": "Dieser Download ist vielleicht schon fertig, aber Ember kann den Ordner für fertige Dateien nicht erreichen, um das zu prüfen. Verbinden Sie das Laufwerk und starten Sie Ember dann neu. Wenn es das Laufwerk nicht mehr gibt, brechen Sie den Download ab und fügen Sie ihn erneut hinzu.",
+  "error_transfers_finished_needs_restart": "Im Ordner für fertige Dateien liegt eine Datei mit dem Namen und der Größe dieses Downloads. Starten Sie Ember neu, damit es prüfen kann, ob der Download schon fertig ist.",
+  "library_onedrive_question_one": "{count} Datei in Ihren freigegebenen Ordnern wird von OneDrive oder einem ähnlichen Programm synchronisiert. Frühere Versionen von Ember haben solche Dateien ausgelassen. Ab jetzt freigeben?",
+  "library_onedrive_question_other": "{count} Dateien in Ihren freigegebenen Ordnern werden von OneDrive oder einem ähnlichen Programm synchronisiert. Frühere Versionen von Ember haben solche Dateien ausgelassen. Ab jetzt freigeben?",
+  "library_onedrive_share": "Freigeben",
+  "library_onedrive_leave_out": "Auslassen",
+  "library_onedrive_shared_toast": "Ember fügt diese Dateien zur Bibliothek hinzu",
+  "library_onedrive_left_out_toast": "Diese Dateien werden ausgelassen. Sie können das unter Einstellungen → Bibliothek ändern.",
+  "settings_share_onedrive": "Von OneDrive und ähnlichen Programmen synchronisierte Dateien freigeben",
+  "settings_share_onedrive_hint": "Gilt für Dateien in den Ordnern, die Sie freigeben. Dateien, die nur online gespeichert sind, werden nie freigegeben.",
+  "error_sharing_onedrive_choice_failed": "Ihre Auswahl konnte nicht gespeichert werden: {detail}",
+  "library_unopened_shares_one": "{folder} wird nicht freigegeben, weil die Konfigurationsdatei von emberd den Ordner nicht nennt. Tragen Sie ihn unter shared oder browse_under in [folders] ein und starten Sie emberd dann neu.",
+  "library_unopened_shares_other": "{count} Ordner werden nicht freigegeben, weil die Konfigurationsdatei von emberd sie nicht nennt ({folders}). Tragen Sie sie unter shared oder browse_under in [folders] ein und starten Sie emberd dann neu."
 }

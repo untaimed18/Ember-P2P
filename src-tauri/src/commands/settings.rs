@@ -110,6 +110,7 @@ const BACKEND_OWNED_SETTINGS_FIELDS: &[&str] = &[
     "pending_friends_only",
     "pending_folder_allowlists",
     "withheld_folder_files",
+    "unopened_shares",
     "shared_folder_scan_cursors",
     // Historical one-shot marker; the overlay is now always on, but the
     // renderer still must not clear it (it would re-run the migration).
@@ -561,6 +562,55 @@ pub(crate) fn shared_paths_overlap(a: &std::path::Path, b: &std::path::Path) -> 
     let a = normalized_path_components(a);
     let b = normalized_path_components(b);
     a == b || (a.len() < b.len() && b.starts_with(&a)) || (b.len() < a.len() && a.starts_with(&b))
+}
+
+/// Take `folder`, already off the shared folders, aside for when it may be
+/// shared again ([`AppSettings::unopened_shares`]), with a copy of the lists
+/// that say which of its files are. The lists themselves stay: a folder around
+/// it or in it can be shared all the same, and they keep out of that one what
+/// they kept out of this.
+#[cfg_attr(not(feature = "server"), allow(dead_code))]
+pub(crate) fn set_share_aside(settings: &mut AppSettings, folder: String) {
+    let key = crate::search::index::normalize_path_key(&folder);
+    let inside = |lists: &std::collections::HashMap<String, Vec<String>>| {
+        lists
+            .iter()
+            .filter(|(listed, _)| crate::commands::sharing::path_key_covers(&key, listed))
+            .map(|(listed, files)| (listed.clone(), files.clone()))
+            .collect()
+    };
+    let aside = crate::types::UnopenedShare {
+        allowlists: inside(&settings.pending_folder_allowlists),
+        withheld: inside(&settings.withheld_folder_files),
+        folder,
+    };
+    settings.unopened_shares.retain(|share| crate::search::index::normalize_path_key(&share.folder) != key);
+    settings.unopened_shares.push(aside);
+}
+
+/// Share again those of [`AppSettings::unopened_shares`] that `allowed` lets,
+/// as they were shared. Whether there were any.
+pub(crate) fn take_shares_back(settings: &mut AppSettings, allowed: impl Fn(&str) -> bool) -> bool {
+    let (back, still): (Vec<_>, Vec<_>) =
+        std::mem::take(&mut settings.unopened_shares).into_iter().partition(|share| allowed(&share.folder));
+    settings.unopened_shares = still;
+    if back.is_empty() {
+        return false;
+    }
+    for share in back {
+        // Lists still there, or made since, say it as it is now.
+        for (folder, list) in share.allowlists {
+            settings.pending_folder_allowlists.entry(folder).or_insert(list);
+        }
+        for (folder, list) in share.withheld {
+            settings.withheld_folder_files.entry(folder).or_insert(list);
+        }
+        if !settings.shared_folders.contains(&share.folder) {
+            settings.shared_folders.push(share.folder);
+        }
+    }
+    settings.shared_folders = dedupe_overlapping_shared_folders(std::mem::take(&mut settings.shared_folders)).0;
+    true
 }
 
 /// Drop exact duplicates and nested children, preferring the shorter (parent)
@@ -3146,6 +3196,11 @@ async fn save_settings_pass(
 
     // In force from here on, under the save lock and so in save order. What was
     // published is taken back below, once the lock is free.
+    let cloud_changed = settings.share_cloud_files != old_settings.share_cloud_files;
+    if cloud_changed {
+        crate::sharing::cloud::set(settings.share_cloud_files);
+        crate::sharing::room_library::forget_listings();
+    }
     let never_shared_changed = settings.never_shared_extensions != old_settings.never_shared_extensions;
     if never_shared_changed {
         crate::sharing::never_shared::set(&settings.never_shared_extensions);
@@ -3258,6 +3313,14 @@ async fn save_settings_pass(
     };
     drop(_settings_save_guard);
 
+    // What may be shared now is for the next walk to list. What may not goes at
+    // once: a walk can wait on another, or on hashing the user has stopped.
+    if cloud_changed && settings.share_cloud_files == Some(true) {
+        let shared = settings.shared_folders.iter().map(std::path::PathBuf::from).collect();
+        crate::commands::sharing::queue_rescan(&app, shared);
+    } else if cloud_changed && old_settings.share_cloud_files == Some(true) {
+        crate::host::async_runtime::spawn(crate::commands::sharing::withdraw_cloud_files(app.clone()));
+    }
     if never_shared_changed {
         crate::commands::feeds::note_never_shared_changed(&app, old_settings.never_shared_extensions.clone());
         follow_never_shared(&app, old_settings.never_shared_extensions.clone());
@@ -6548,6 +6611,42 @@ mod tests {
         ]);
         assert!(changed, "a config saved with both spellings is repaired on load");
         assert_eq!(deduped, vec![r"\\?\C:\a\Downloads".to_string(), r"\\?\C:\a\Ember releases".to_string()]);
+    }
+
+    /// A share set aside comes back as it was, what was withheld in it still
+    /// withheld, and only once it may.
+    #[test]
+    fn a_share_set_aside_comes_back_with_its_limits() {
+        let key = crate::search::index::normalize_path_key;
+        let root = if cfg!(windows) { r"C:\ember-aside" } else { "/ember-aside" };
+        let at = |parts: &[&str]| {
+            parts.iter().fold(std::path::PathBuf::from(root), |path, part| path.join(part)).to_string_lossy().into_owned()
+        };
+        let (films, other) = (at(&["Films"]), at(&["Films 2"]));
+        let mut settings = AppSettings { shared_folders: vec![other.clone()], ..Default::default() };
+        let part = |path: &str| (key(path), vec![key(&at(&["Films", "a.mkv"]))]);
+        settings.pending_folder_allowlists =
+            [part(&films), part(&at(&["Films", "Private"])), part(&other)].into_iter().collect();
+        settings.withheld_folder_files = [part(&films)].into_iter().collect();
+        let mut before = settings.clone();
+        before.shared_folders.push(films.clone());
+
+        set_share_aside(&mut settings, films.clone());
+        assert_eq!(settings.shared_folders, std::slice::from_ref(&other));
+        assert_eq!(settings.pending_folder_allowlists, before.pending_folder_allowlists, "for a folder around it");
+        assert_eq!(settings.unopened_shares[0].allowlists.len(), 2, "its own and that of the folder in it");
+        // Tidied away meanwhile, as lists of folders not shared can be.
+        settings.pending_folder_allowlists.retain(|folder, _| *folder == key(&other));
+        settings.withheld_folder_files.clear();
+        let mut kept: AppSettings =
+            serde_json::from_value(serde_json::to_value(&settings).unwrap()).expect("as config.json keeps it");
+        assert!(!take_shares_back(&mut kept, |_| false));
+        assert_eq!(kept.unopened_shares.len(), 1);
+        assert!(take_shares_back(&mut kept, |folder| folder == films));
+        assert!(kept.unopened_shares.is_empty());
+        assert_eq!(kept.shared_folders, before.shared_folders);
+        assert_eq!(kept.pending_folder_allowlists, before.pending_folder_allowlists);
+        assert_eq!(kept.withheld_folder_files, before.withheld_folder_files);
     }
 
     #[test]

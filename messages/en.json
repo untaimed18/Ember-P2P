@@ -5741,5 +5741,19 @@
   "feeds_items_never_shared_one": "{name} stays in this feed but isn't published, because its file type is never shared, as set in Settings.",
   "feeds_items_never_shared_other": "{count} files, including {name}, stay in this feed but aren't published, because their file types are never shared, as set in Settings.",
   "feeds_publish_ask_never_shared_one": "{name} won't be published, because its file type is never shared, as set in Settings. It stays in your own copy of the feed.",
-  "feeds_publish_ask_never_shared_other": "{count} files, including {name}, won't be published, because their file types are never shared, as set in Settings. They stay in your own copy of the feed."
+  "feeds_publish_ask_never_shared_other": "{count} files, including {name}, won't be published, because their file types are never shared, as set in Settings. They stay in your own copy of the feed.",
+  "transfers_failure_reason_finished_folder_offline": "The folder for finished files wasn't connected when Ember started, and this download may already be finished there. Connect the drive and restart Ember. If the drive is gone, cancel this download and add it again.",
+  "error_transfers_finished_folder_away": "This download may already be finished, but Ember can't reach the folder for finished files to check. Connect its drive, then restart Ember. If the drive is gone, cancel the download and add it again.",
+  "error_transfers_finished_needs_restart": "The folder for finished files has a file with this download's name and size. Restart Ember so it can check whether the download is already finished.",
+  "library_onedrive_question_one": "{count} file in your shared folders is synced by OneDrive or a similar program. Earlier versions of Ember left such files out. Share it from now on?",
+  "library_onedrive_question_other": "{count} files in your shared folders are synced by OneDrive or a similar program. Earlier versions of Ember left such files out. Share them from now on?",
+  "library_onedrive_share": "Share",
+  "library_onedrive_leave_out": "Leave out",
+  "library_onedrive_shared_toast": "Ember is adding these files to the Library",
+  "library_onedrive_left_out_toast": "These files are left out. You can change this in Settings → Library.",
+  "settings_share_onedrive": "Share files synced by OneDrive and similar programs",
+  "settings_share_onedrive_hint": "Applies to files inside the folders you share. Files stored only online are never shared.",
+  "error_sharing_onedrive_choice_failed": "Could not save your choice: {detail}",
+  "library_unopened_shares_one": "{folder} isn't shared, because emberd's config file doesn't name it. Add it to shared or browse_under in [folders], then restart emberd.",
+  "library_unopened_shares_other": "{count} folders aren't shared, because emberd's config file doesn't name them ({folders}). Add them to shared or browse_under in [folders], then restart emberd."
 }

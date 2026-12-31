@@ -1357,9 +1357,28 @@ pub(crate) fn setup(app: &crate::host::AppHandle) -> Result<(), Box<dyn std::err
     // The folders `emberd.toml` names: in the settings, and approved below.
     #[cfg(feature = "server")]
     let operator_roots = server::apply_operator_folders(&mut config, &data_dir, &db);
+    // Shares emberd set aside on this profile. Its config says nothing here,
+    // and one whose approval lapsed meanwhile is offered for approval again.
+    #[cfg(not(feature = "server"))]
+    {
+        let mut settings = config.settings.clone();
+        if commands::settings::take_shares_back(&mut settings, |_| true) {
+            let saved = config
+                .prepare_save_settings(&settings)
+                .and_then(|(text, tmp, path)| storage::config::AppConfig::write_to_disk(&text, &tmp, &path));
+            if let Err(error) = saved {
+                tracing::warn!("Could not save the shares emberd had set aside: {error}");
+            }
+            config.settings = settings;
+        }
+        if let Err(error) = db.take_room_library_folders_back(|_| true) {
+            tracing::warn!("Could not put back the channel library folders emberd had set aside: {error}");
+        }
+    }
     let settings = config.settings.clone();
     // Before the Library is read or anything can be offered.
     sharing::never_shared::set(&settings.never_shared_extensions);
+    sharing::cloud::set(settings.share_cloud_files);
     // Before anything opens a socket: with an interface chosen and not
     // there, nothing does (see `net_bind`).
     net_bind::configure(&settings.bind_interface, &settings.bind_interface_name);
@@ -1430,12 +1449,24 @@ pub(crate) fn setup(app: &crate::host::AppHandle) -> Result<(), Box<dyn std::err
     };
     // Before the library is scanned too: no walk of a shared folder may enter
     // a folder kept for a room.
+    #[cfg(feature = "server")]
+    if let Err(error) = db.take_room_library_folders_back(server::room_folder_opened) {
+        tracing::warn!("Could not put back the channel library folders the config opens again: {error}");
+    }
     match db.room_libraries() {
         #[cfg(feature = "server")]
         Ok(rows) => sharing::room_library::load(server::confine_room_libraries(&db, rows)),
         #[cfg(not(feature = "server"))]
         Ok(rows) => sharing::room_library::load(rows),
         Err(error) => tracing::error!("Could not read the room libraries: {error}"),
+    }
+    match db.room_library_folders_aside() {
+        Ok(folders) => {
+            #[cfg(feature = "server")]
+            let folders = folders.into_iter().filter(|folder| !server::names_share(folder)).collect();
+            sharing::room_library::set_aside(folders);
+        }
+        Err(error) => tracing::error!("Could not read the folders out of their channel libraries: {error}"),
     }
     match db.transfer_collection_folders() {
         Ok(rows) => storage::category_folders::load_collection_folders(rows),

@@ -5741,5 +5741,19 @@
   "feeds_items_never_shared_one": "Plik {name} zostaje w tym feedzie, ale nie jest publikowany, ponieważ jego typ nigdy nie jest udostępniany, zgodnie z Ustawieniami.",
   "feeds_items_never_shared_other": "Niektóre pliki, w tym {name}, zostają w tym feedzie, ale nie są publikowane, ponieważ ich typy nigdy nie są udostępniane, zgodnie z Ustawieniami. Liczba plików: {count}.",
   "feeds_publish_ask_never_shared_one": "Plik {name} nie zostanie opublikowany, ponieważ jego typ nigdy nie jest udostępniany, zgodnie z Ustawieniami. Zostaje w twojej własnej kopii feedu.",
-  "feeds_publish_ask_never_shared_other": "Niektóre pliki, w tym {name}, nie zostaną opublikowane, ponieważ ich typy nigdy nie są udostępniane, zgodnie z Ustawieniami (liczba plików: {count}). Zostają w twojej własnej kopii feedu."
+  "feeds_publish_ask_never_shared_other": "Niektóre pliki, w tym {name}, nie zostaną opublikowane, ponieważ ich typy nigdy nie są udostępniane, zgodnie z Ustawieniami (liczba plików: {count}). Zostają w twojej własnej kopii feedu.",
+  "transfers_failure_reason_finished_folder_offline": "Folder na ukończone pliki nie był podłączony podczas uruchamiania Ember, a to pobieranie może już być w nim ukończone. Podłącz dysk i uruchom Ember ponownie. Jeśli nie masz już tego dysku, anuluj to pobieranie i dodaj je ponownie.",
+  "error_transfers_finished_folder_away": "To pobieranie może już być ukończone, ale Ember nie ma dostępu do folderu na ukończone pliki, aby to sprawdzić. Podłącz jego dysk, a potem uruchom Ember ponownie. Jeśli nie masz już tego dysku, anuluj pobieranie i dodaj je ponownie.",
+  "error_transfers_finished_needs_restart": "W folderze na ukończone pliki jest plik o nazwie i rozmiarze tego pobierania. Uruchom Ember ponownie, aby sprawdził, czy pobieranie jest już ukończone.",
+  "library_onedrive_question_one": "{count} plik w twoich udostępnionych folderach jest synchronizowany przez OneDrive lub podobny program. Wcześniejsze wersje Ember pomijały takie pliki. Udostępniać go od teraz?",
+  "library_onedrive_question_other": "Pliki w twoich udostępnionych folderach synchronizowane przez OneDrive lub podobny program: {count}. Wcześniejsze wersje Ember pomijały takie pliki. Udostępniać je od teraz?",
+  "library_onedrive_share": "Udostępniaj",
+  "library_onedrive_leave_out": "Pomijaj",
+  "library_onedrive_shared_toast": "Ember dodaje te pliki do Biblioteki",
+  "library_onedrive_left_out_toast": "Te pliki są pomijane. Możesz to zmienić w Ustawieniach → Biblioteka.",
+  "settings_share_onedrive": "Udostępniaj pliki synchronizowane przez OneDrive i podobne programy",
+  "settings_share_onedrive_hint": "Dotyczy plików w folderach, które udostępniasz. Pliki przechowywane tylko online nigdy nie są udostępniane.",
+  "error_sharing_onedrive_choice_failed": "Nie udało się zapisać twojego wyboru: {detail}",
+  "library_unopened_shares_one": "Folder {folder} nie jest udostępniany, ponieważ plik konfiguracyjny emberd go nie wymienia. Dodaj go do shared lub browse_under w sekcji [folders], a potem uruchom emberd ponownie.",
+  "library_unopened_shares_other": "Foldery, które nie są udostępniane, ponieważ plik konfiguracyjny emberd ich nie wymienia: {count} ({folders}). Dodaj je do shared lub browse_under w sekcji [folders], a potem uruchom emberd ponownie."
 }

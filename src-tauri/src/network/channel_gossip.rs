@@ -4988,9 +4988,29 @@ fn settled_mark(room: &HashMap<[u8; 32], NeighborWalk>, now: std::time::Instant)
 /// nothing the first time. For this run only: a mark from an earlier one is
 /// where we left off, and asking past it from nothing would bring the newest
 /// lines alone and leave a gap behind them.
-fn rooms_from_nothing() -> &'static parking_lot::Mutex<HashSet<[u8; 16]>> {
-    static ROOMS: std::sync::OnceLock<parking_lot::Mutex<HashSet<[u8; 16]>>> = std::sync::OnceLock::new();
+///
+/// Each with when that was, in Unix seconds: it goes for [`ROOM_IS_NEW_SECS`].
+/// In a run of days, the neighbor asked first after a night's sleep would be
+/// asked from nothing too, with the same gap.
+fn rooms_from_nothing() -> &'static parking_lot::Mutex<HashMap<[u8; 16], i64>> {
+    static ROOMS: std::sync::OnceLock<parking_lot::Mutex<HashMap<[u8; 16], i64>>> = std::sync::OnceLock::new();
     ROOMS.get_or_init(Default::default)
+}
+
+/// How long a room joined counts as new, its neighbors asked for its latest
+/// lines first.
+const ROOM_IS_NEW_SECS: i64 = 3600;
+
+/// Since when a room joined is new: the last hour, and not before this run,
+/// which is what `run_started` fixes when the network starts.
+fn new_rooms_since(now: i64) -> i64 {
+    run_started().max(now.saturating_sub(ROOM_IS_NEW_SECS))
+}
+
+/// When this run of Ember began, in Unix seconds.
+pub(super) fn run_started() -> i64 {
+    static STARTED: std::sync::OnceLock<i64> = std::sync::OnceLock::new();
+    *STARTED.get_or_init(|| chrono::Utc::now().timestamp())
 }
 
 /// Where to ask `peer` for catch-up from now: on from its own walk
@@ -5028,13 +5048,15 @@ async fn next_catch_up_since(db: &Arc<Database>, channel_id: [u8; 16], peer: [u8
 /// [`rooms_from_nothing`], or else the room's stored mark, or else `start`
 /// ([`Database::channel_catch_up_start`]).
 fn first_catch_up_since(db: &Database, channel_id: [u8; 16], start: i64) -> i64 {
-    if rooms_from_nothing().lock().contains(&channel_id) {
+    let now = chrono::Utc::now().timestamp();
+    let since = rooms_from_nothing().lock().get(&channel_id).copied();
+    if since.is_some_and(|since| (0..ROOM_IS_NEW_SECS).contains(&now.saturating_sub(since))) {
         return 0;
     }
     match db.channel_history_synced_through(&hex::encode(channel_id)) {
         Ok(Some(mark)) => mark,
         Ok(None) if start == 0 => {
-            rooms_from_nothing().lock().insert(channel_id);
+            rooms_from_nothing().lock().insert(channel_id, now);
             0
         }
         _ => start,
@@ -5196,7 +5218,7 @@ pub(super) async fn maybe_sync_channel_history(
         };
         let wall = chrono::Utc::now().timestamp();
         let start = db
-            .channel_catch_up_start(&ch.channel_id)
+            .channel_catch_up_start(&ch.channel_id, new_rooms_since(wall))
             .unwrap_or(0)
             .min(wall)
             .max(0);
@@ -5216,8 +5238,9 @@ pub(super) async fn maybe_sync_channel_history(
         // neighbor, not the newest line held: one live line arriving after time
         // away would otherwise put the whole backlog behind it, never to be
         // asked for. A room with no mark yet starts from the newest line when
-        // it holds any of its history, and from nothing when all it holds was
-        // said since we joined. See `next_catch_up_since`.
+        // it holds any of its history. When all it holds was said since we
+        // joined, from nothing if that was just now, and else from the oldest of
+        // it. See `next_catch_up_since`.
         let signing = ember::crypto::signing_key_from_bytes(&state.local_ed25519_seed);
         for pk in due {
             if attempts >= ember::channel::CHANNEL_HISTORY_SYNC_ATTEMPTS_PER_TICK {
@@ -5516,7 +5539,7 @@ mod tests {
         db.insert_channel(&channel, &"ee".repeat(32), "Room", "public", false, None, None).unwrap();
         let mark = || db.channel_history_synced_through(&channel).unwrap();
         let (newcomer, regular) = ([1u8; 32], [2u8; 32]);
-        let start = db.channel_catch_up_start(&channel).unwrap();
+        let start = db.channel_catch_up_start(&channel, 0).unwrap();
         assert_eq!(next_catch_up_since(&db, channel_id, newcomer, start).await, 0);
         let told = |through: i64| CatchUpProgress { channel_id, peer: newcomer, through, line_id: [through as u8; 16] };
         assert!(note_catch_up_progress(told(5_000), true));
@@ -5528,6 +5551,10 @@ mod tests {
         assert_eq!(next_catch_up_since(&db, channel_id, newcomer, start).await, 5_010);
         assert_eq!(mark(), Some(5_010));
         assert_eq!(next_catch_up_since(&db, channel_id, regular, start).await, 0);
+        // Hours on in the same run, one not asked yet is asked from the mark.
+        let hours_ago = chrono::Utc::now().timestamp() - ROOM_IS_NEW_SECS;
+        rooms_from_nothing().lock().insert(channel_id, hours_ago);
+        assert_eq!(next_catch_up_since(&db, channel_id, [3u8; 32], start).await, 5_010);
 
         // As after a restart.
         forget_catch_up_frontiers(&channel_id);

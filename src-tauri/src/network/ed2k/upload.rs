@@ -7764,10 +7764,14 @@ impl UploadHandler {
         if self.lists_to_everyone(&file_hash).await {
             return;
         }
-        // Nor for one offered to everyone until its type went on the list of
-        // those never shared: the asker had it from us, and a folder of them
-        // was enough for a ban.
-        if crate::sharing::never_shared::was_offered(&file_hash) {
+        // Nor for one offered to everyone until lately, its type put on the
+        // list of those never shared say: the asker had it from us, and a
+        // folder of them was enough for a ban. One unshared or restricted
+        // since is charged like any other we do not offer.
+        if crate::sharing::never_shared::was_offered(&file_hash)
+            && !unshared_snapshot_contains(&self.friends_only_hashes, &file_hash)
+            && !self.hash_is_friends_only(&file_hash).await
+        {
             return;
         }
         let banned = self

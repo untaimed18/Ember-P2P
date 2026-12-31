@@ -25,6 +25,10 @@ pub const FIREWALL_RECHECK_SECS: i64 = 3600;
 /// anything (UDPFirewallTester.cpp:56-68). Each cycle draws new testers.
 const SILENT_UDP_RECHECK_SECS: i64 = 5 * 60;
 const MAX_QUICK_UDP_RECHECKS: u32 = 3;
+/// How soon others are asked when nobody answered the TCP check that followed a
+/// change of our address, and how many such cycles say nothing.
+const SILENT_AFTER_MOVE_RECHECK_SECS: i64 = 90;
+const MAX_SILENT_AFTER_MOVE: u32 = 3;
 /// How long to wait for firewall responses before concluding
 const RESPONSE_WINDOW_SECS: i64 = 30;
 
@@ -75,6 +79,9 @@ pub struct FirewallChecker {
     udp_firewall_succeeded: bool,
     /// Cycles in a row that ended without a UDP answer, UDP not proven open.
     silent_udp_cycles: u32,
+    /// Since TCP was proven open at an address we have moved from: the cycles
+    /// in which nobody asked has answered at all.
+    silent_since_move: Option<u32>,
 }
 
 impl FirewallChecker {
@@ -97,6 +104,7 @@ impl FirewallChecker {
             pending_udp_check_ips: HashSet::new(),
             udp_firewall_succeeded: false,
             silent_udp_cycles: 0,
+            silent_since_move: None,
         }
     }
 
@@ -114,6 +122,7 @@ impl FirewallChecker {
         if !keep_tcp {
             if self.tcp_status == FirewallStatus::Open {
                 self.tcp_status = FirewallStatus::Unknown;
+                self.silent_since_move = Some(0);
             }
             self.tcp_responses_received = 0;
         }
@@ -392,9 +401,25 @@ impl FirewallChecker {
         // Never downgrade a confirmed-Open status to Firewalled based on a single
         // check cycle where contacts didn't respond (they might just be offline).
         // Only mark Firewalled if we've never been confirmed Open.
-        if self.tcp_responses_received > 0 {
+        // Nor right after we moved, when it was open before and nobody asked has
+        // answered at all: after a sleep the contacts are hours old and gone,
+        // which says nothing of our port. Others are asked in a moment.
+        let nobody_there = self.tcp_status == FirewallStatus::Unknown
+            && self.tcp_responses_received == 0
+            && self.tcp_requests_sent > 0
+            && self.tcp_check_answers == 0;
+        let mut silent_move = false;
+        if let Some(cycles) = self.silent_since_move.filter(|cycles| nobody_there && *cycles < MAX_SILENT_AFTER_MOVE) {
+            self.silent_since_move = Some(cycles + 1);
+            // Its silence over UDP is the same silence, and must not use up
+            // the few quick UDP checks.
+            silent_move = true;
+            debug!("TCP firewall check: nobody answered since our address moved; asking again");
+        } else if self.tcp_responses_received > 0 {
+            self.silent_since_move = None;
             self.tcp_status = FirewallStatus::Open;
         } else if self.tcp_requests_sent > 0 && self.tcp_status != FirewallStatus::Open {
+            self.silent_since_move = None;
             self.tcp_status = FirewallStatus::Firewalled;
             info!(
                 "TCP firewall check complete: FIREWALLED (0/{} responses)",
@@ -419,7 +444,7 @@ impl FirewallChecker {
         }
         self.silent_udp_cycles =
             if self.udp_firewall_responses_received == 0 && self.udp_status != FirewallStatus::Open {
-                self.silent_udp_cycles.saturating_add(1)
+                self.silent_udp_cycles.saturating_add(u32::from(!silent_move))
             } else {
                 0
             };
@@ -451,7 +476,11 @@ impl FirewallChecker {
         if self.checking {
             return false;
         }
-        let interval = if (1..=MAX_QUICK_UDP_RECHECKS).contains(&self.silent_udp_cycles) {
+        let interval = if self.tcp_status == FirewallStatus::Unknown
+            && self.silent_since_move.is_some_and(|cycles| cycles > 0)
+        {
+            SILENT_AFTER_MOVE_RECHECK_SECS
+        } else if (1..=MAX_QUICK_UDP_RECHECKS).contains(&self.silent_udp_cycles) {
             SILENT_UDP_RECHECK_SECS
         } else {
             FIREWALL_RECHECK_SECS
@@ -554,6 +583,7 @@ mod tests {
 
         fw.start_check();
         fw.record_tcp_request_sent(Ipv4Addr::new(8, 8, 8, 8));
+        fw.handle_firewalled_response(Ipv4Addr::new(81, 2, 69, 160), Ipv4Addr::new(8, 8, 8, 8));
         fw.last_check_start -= RESPONSE_WINDOW_SECS;
         assert!(fw.evaluate());
         assert!(fw.tcp_firewalled(), "closed on the new network");
@@ -605,6 +635,45 @@ mod tests {
         fw.handle_tcp_connect_back();
         assert_eq!(fw.last_cycle().tcp_open, Some(true));
         assert_eq!(fw.last_cycle().udp_open, None, "no UDP answer came");
+    }
+
+    /// Contacts gone since before a sleep are no verdict on a port that was
+    /// open: others are asked soon. One who answers that nobody got through is.
+    #[test]
+    fn silence_after_a_move_does_not_close_an_open_port_at_once() {
+        let peer = Ipv4Addr::new(8, 8, 8, 8);
+        let run = |fw: &mut FirewallChecker, answered: bool| {
+            fw.start_check();
+            fw.record_tcp_request_sent(peer);
+            if answered {
+                fw.handle_firewalled_response(Ipv4Addr::new(81, 2, 69, 160), peer);
+            }
+            fw.last_check_start -= RESPONSE_WINDOW_SECS;
+            assert!(fw.evaluate());
+            fw.tcp_status()
+        };
+        let moved = || {
+            let mut fw = FirewallChecker::new();
+            fw.start_check();
+            fw.handle_tcp_connect_back();
+            fw.last_check_start -= RESPONSE_WINDOW_SECS;
+            fw.record_tcp_request_sent(peer);
+            assert!(fw.evaluate());
+            assert_eq!(fw.tcp_status(), FirewallStatus::Open);
+            fw.forget_open_verdicts(false);
+            fw
+        };
+        let mut fw = moved();
+        for _ in 0..MAX_SILENT_AFTER_MOVE {
+            assert_eq!(run(&mut fw, false), FirewallStatus::Unknown);
+            assert!(!fw.should_recheck());
+            fw.last_check_start -= SILENT_AFTER_MOVE_RECHECK_SECS;
+            assert!(fw.should_recheck());
+        }
+        assert_eq!(run(&mut fw, false), FirewallStatus::Firewalled, "in the end it is");
+
+        assert_eq!(run(&mut moved(), true), FirewallStatus::Firewalled, "an answer settles it");
+        assert_eq!(run(&mut FirewallChecker::new(), false), FirewallStatus::Firewalled, "never proven open");
     }
 
     /// Testers that never answer are no verdict on our port, so others are

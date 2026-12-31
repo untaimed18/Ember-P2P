@@ -253,6 +253,12 @@ export async function getOnlineOnlyCount(): Promise<number> {
   return invoke('get_online_only_count');
 }
 
+/** Files OneDrive or its like syncs in shared folders, left out until the user
+ *  says whether to share them; 0 once they have. */
+export async function getCloudFilesToAskAbout(): Promise<number> {
+  return invoke('get_cloud_files_to_ask_about');
+}
+
 export async function getFolderPriorities(): Promise<Record<string, string>> {
   return invoke('get_folder_priorities');
 }

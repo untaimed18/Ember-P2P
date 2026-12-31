@@ -214,13 +214,14 @@ pub(in crate::network) async fn on_bootstrap_tick(
         clear_external_udp_for_firewall_recheck(state);
         if let Ok(mut probes) = firewall_probe_ips.lock() { probes.clear(); }
 
-        let fw_contacts: Vec<KadContact> = state
-            .routing_table
-            .all_contacts()
-            .filter(|c| c.verified && !c.is_dead())
-            .take(checks)
-            .cloned()
-            .collect();
+        // Those heard from last: in table order the same few were asked each
+        // time, and after a sleep they could all be gone.
+        let mut askable: Vec<&KadContact> =
+            state.routing_table.all_contacts().filter(|c| c.verified && !c.is_dead()).collect();
+        askable.sort_by_key(|c| std::cmp::Reverse(c.last_seen));
+        let mut askable: Vec<KadContact> = askable.into_iter().take(checks * 2).cloned().collect();
+        let udp_contacts = askable.split_off(checks.min(askable.len()));
+        let fw_contacts = askable;
         let fw_tcp_port = advertised_tcp_port(state);
         for contact in &fw_contacts {
             let addr = SocketAddr::new(contact.ip.into(), contact.udp_port);
@@ -253,14 +254,6 @@ pub(in crate::network) async fn on_bootstrap_tick(
                 }
             }
         }
-        let udp_contacts: Vec<KadContact> = state
-            .routing_table
-            .all_contacts()
-            .filter(|c| c.verified && !c.is_dead())
-            .skip(checks)
-            .take(checks)
-            .cloned()
-            .collect();
         for contact in &udp_contacts {
             let addr = SocketAddr::new(contact.ip.into(), contact.udp_port);
             let msg = KadMessage::Ping;

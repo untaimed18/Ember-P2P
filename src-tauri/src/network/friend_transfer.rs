@@ -1153,10 +1153,32 @@ pub(super) fn note_download_friend(
     });
 }
 
+/// Unfinished downloads the user found by a search, and so public whatever a
+/// friend who has the file too keeps to theirs.
+static FOUND_PUBLICLY: parking_lot::RwLock<Option<HashSet<String>>> = parking_lot::RwLock::new(None);
+
+/// Remember, for this run, that `transfer_ids` were found by a search. Kept
+/// across restarts by [`Database::note_download_found_publicly`].
+pub fn note_found_publicly(transfer_ids: impl IntoIterator<Item = String>) {
+    FOUND_PUBLICLY.write().get_or_insert_default().extend(transfer_ids);
+}
+
+pub fn forget_found_publicly(transfer_id: &str) {
+    if let Some(ids) = FOUND_PUBLICLY.write().as_mut() {
+        ids.remove(transfer_id);
+    }
+}
+
+fn found_publicly(transfer_id: &str) -> bool {
+    FOUND_PUBLICLY.read().as_ref().is_some_and(|ids| ids.contains(transfer_id))
+}
+
 /// Keep download `transfer_id` to friends when `friend`, whom it comes from,
 /// keeps the file to theirs: whether it is. Not one we share with everyone
-/// already. Restricting only narrows what we publish, so whether they are a
-/// friend is not asked.
+/// already, nor one found by a search: a friend who has that file too, and is
+/// asked for it as one more source, does not make it a private one.
+/// Restricting only narrows what we publish, so whether they are a friend is
+/// not asked.
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn keep_as_restricted_as_friend(
     state: &mut NetworkState,
@@ -1172,6 +1194,7 @@ pub(super) async fn keep_as_restricted_as_friend(
         return false;
     };
     if !friend.is_some_and(|friend| super::browse::friend_marked_friends_only(friend, &hash))
+        || found_publicly(transfer_id)
         || hash16_has_public_copy(&hash, &*local_index.read().await, known_files)
     {
         return false;

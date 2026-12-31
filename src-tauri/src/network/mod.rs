@@ -59,6 +59,8 @@ mod ember_sim;
 #[cfg(test)]
 mod ember_sim_growth;
 
+pub(crate) use friend_transfer::note_found_publicly;
+
 /// The upload listener could not open the TCP port this session: another
 /// program holds it. Read by the connection doctor through the stats.
 pub(crate) static TCP_LISTEN_FAILED: std::sync::atomic::AtomicBool =
@@ -252,6 +254,10 @@ fn saved_download_friends(db: &Database) -> HashMap<String, [u8; 16]> {
             }
         }
         Err(e) => warn!("Could not read the files friends have offered: {e}"),
+    }
+    match db.downloads_found_publicly() {
+        Ok(ids) => friend_transfer::note_found_publicly(ids),
+        Err(e) => warn!("Could not read which downloads were found by a search: {e}"),
     }
     match db.transfer_friends() {
         Ok(rows) => rows.into_iter().filter_map(|(id, friend)| Some((id, hash16(&friend)?))).collect(),
@@ -2429,6 +2435,8 @@ pub async fn start_network(deps: NetworkDeps) -> anyhow::Result<()> {
     // matching the eMule UX the user pointed out.
     let mut udp_source_timer = tokio::time::interval(std::time::Duration::from_millis(200));
     udp_source_timer.set_missed_tick_behavior(MissedTickBehavior::Skip);
+    channel_gossip::run_started();
+    let mut recalled_published = false;
     let mut cleanup_timer = tokio::time::interval(std::time::Duration::from_secs(300));
     cleanup_timer.set_missed_tick_behavior(MissedTickBehavior::Skip);
     // `None` so the first cleanup tick sweeps, clearing anything left queued by
@@ -2953,6 +2961,11 @@ pub async fn start_network(deps: NetworkDeps) -> anyhow::Result<()> {
         // settling at startup, until when every file is withheld.
         if known_files.denied_is_stale() {
             sync_shared_friends_only_hashes(&shared_friends_only_hashes, &mut known_files);
+        }
+        // Once, as soon as the catalog and the choices are both known.
+        if !recalled_published && known_files.is_authoritative() && !known_files.denied().is_everything() {
+            recalled_published = true;
+            crate::sharing::never_shared::note_stopped(publishing::published_lately(&known_files));
         }
 
         // Commands above, or in the last pass, that wait on known.met: one

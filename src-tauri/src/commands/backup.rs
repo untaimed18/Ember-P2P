@@ -3526,8 +3526,8 @@ fn keep_never_shared(data_dir: &Path, backup_dir: &Path) {
 
 /// emberd's part of [`sanitize_restored_config`]: the download folder becomes
 /// emberd's own (the web interface cannot choose one), the archive's
-/// `Downloads` share follows it there, and earlier download folders and shares
-/// outside what the config allows are dropped. Whether anything changed.
+/// `Downloads` share follows it there, and earlier download folders outside
+/// what the config allows are dropped. Whether anything changed.
 #[cfg(feature = "server")]
 fn confine_restored_folders(obj: &mut serde_json::Map<String, serde_json::Value>) -> bool {
     use crate::commands::settings::normalized_path_components as parts_of;
@@ -3550,10 +3550,10 @@ fn confine_restored_folders(obj: &mut serde_json::Map<String, serde_json::Value>
             }
         }
     }
-    for (key, what) in [
-        ("previous_download_folders", "earlier download folder(s)"),
-        ("shared_folders", "shared folder(s)"),
-    ] {
+    // Not the shared folders: the start that follows sets those aside that the
+    // config does not open, and the Library names them
+    // (`server::apply_operator_folders`). Dropped here, nobody heard of them.
+    for (key, what) in [("previous_download_folders", "earlier download folder(s)")] {
         let Some(folders) = obj.get_mut(key).and_then(|v| v.as_array_mut()) else {
             continue;
         };
@@ -3724,6 +3724,16 @@ fn sanitize_restored_config(data_dir: &Path) -> RestoredFolders {
             );
             changed = true;
         }
+    }
+
+    // Those emberd set aside are shared again here, and looked at as well.
+    if let Some(aside) = obj.get_mut("unopened_shares").and_then(|v| v.as_array_mut()) {
+        let before = aside.len();
+        aside.retain(|share| {
+            let folder = share.get("folder").and_then(|folder| folder.as_str());
+            folder.is_some_and(|folder| !crate::security::is_network_path(folder))
+        });
+        changed |= aside.len() != before;
     }
 
     if !changed {
@@ -4956,7 +4966,8 @@ mod tests {
 
     /// emberd's config, not the archive, says where downloads go and what may
     /// be shared: the restored download folder gives way to emberd's, its
-    /// `Downloads` share follows, and what lies outside the config is dropped.
+    /// `Downloads` share follows, and an earlier download folder outside the
+    /// config is dropped.
     #[cfg(feature = "server")]
     #[test]
     fn emberd_keeps_its_own_folders_over_a_restored_configs() {
@@ -4979,8 +4990,12 @@ mod tests {
         assert_eq!(config["previous_download_folders"], serde_json::json!([text(&inside_own)]));
         assert_eq!(
             config["shared_folders"],
-            serde_json::json!([text(&own.join("Downloads"))]),
-            "the archive's Downloads share follows; the rest, `..` included, is outside"
+            serde_json::json!([
+                text(&own.join("Downloads")),
+                text(&dir.join("music")),
+                text(&own.join("..").join("escaped")),
+            ]),
+            "the archive's Downloads share follows; the start sets the rest aside"
         );
 
         let mut releases = serde_json::json!({ "ember_releases_folder": text(&elsewhere) });

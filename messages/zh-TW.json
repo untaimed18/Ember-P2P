@@ -5741,5 +5741,19 @@
   "feeds_items_never_shared_one": "{name} 會保留在此訂閱源中，但不會發布，因為依照設定，其檔案類型永不共享。",
   "feeds_items_never_shared_other": "{count} 個檔案（包括 {name}）會保留在此訂閱源中，但不會發布，因為依照設定，它們的檔案類型永不共享。",
   "feeds_publish_ask_never_shared_one": "{name} 不會發布，因為依照設定，其檔案類型永不共享。它會保留在你自己的訂閱源副本中。",
-  "feeds_publish_ask_never_shared_other": "{count} 個檔案（包括 {name}）不會發布，因為依照設定，它們的檔案類型永不共享。它們會保留在你自己的訂閱源副本中。"
+  "feeds_publish_ask_never_shared_other": "{count} 個檔案（包括 {name}）不會發布，因為依照設定，它們的檔案類型永不共享。它們會保留在你自己的訂閱源副本中。",
+  "transfers_failure_reason_finished_folder_offline": "Ember 啟動時，存放已完成檔案的資料夾未連接，此下載可能已在其中完成。請連接磁碟機並重新啟動 Ember。如果該磁碟機已不存在，請取消此下載並重新加入。",
+  "error_transfers_finished_folder_away": "此下載可能已經完成，但 Ember 無法存取存放已完成檔案的資料夾來確認。請連接其所在的磁碟機，然後重新啟動 Ember。如果該磁碟機已不存在，請取消該下載並重新加入。",
+  "error_transfers_finished_needs_restart": "存放已完成檔案的資料夾中有一個與此下載名稱和大小相同的檔案。請重新啟動 Ember，以便檢查此下載是否已經完成。",
+  "library_onedrive_question_one": "你的共享資料夾中有 {count} 個檔案由 OneDrive 或類似程式同步。舊版 Ember 會跳過這類檔案。從現在起共享嗎？",
+  "library_onedrive_question_other": "你的共享資料夾中有 {count} 個檔案由 OneDrive 或類似程式同步。舊版 Ember 會跳過這類檔案。從現在起共享嗎？",
+  "library_onedrive_share": "共享",
+  "library_onedrive_leave_out": "跳過",
+  "library_onedrive_shared_toast": "Ember 正在將這些檔案新增到檔案庫",
+  "library_onedrive_left_out_toast": "這些檔案會被跳過。你可以在「設定 → 檔案庫」中變更。",
+  "settings_share_onedrive": "共享由 OneDrive 和類似程式同步的檔案",
+  "settings_share_onedrive_hint": "適用於你共享的資料夾中的檔案。僅儲存在線上的檔案永不共享。",
+  "error_sharing_onedrive_choice_failed": "無法儲存你的選擇：{detail}",
+  "library_unopened_shares_one": "{folder} 未共享，因為 emberd 的設定檔沒有列出它。請將它加入 [folders] 的 shared 或 browse_under 中，然後重新啟動 emberd。",
+  "library_unopened_shares_other": "{count} 個資料夾未共享，因為 emberd 的設定檔沒有列出它們（{folders}）。請將它們加入 [folders] 的 shared 或 browse_under 中，然後重新啟動 emberd。"
 }

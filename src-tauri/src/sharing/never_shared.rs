@@ -119,7 +119,8 @@ pub fn no_longer_offered(rows: &[crate::types::FileInfo], before: &str) -> HashS
 }
 
 /// What was offered to everyone earlier in this run, until its type was put on
-/// the list. Peers were told of it by us and go on asking for a while.
+/// the list, and what the run before published shortly before it ended. Peers
+/// were told of it by us and go on asking for a while.
 static STOPPED: parking_lot::RwLock<Option<HashSet<[u8; 16]>>> = parking_lot::RwLock::new(None);
 
 /// Remember that `hashes`, offered to everyone until now, are not any more.
@@ -127,8 +128,8 @@ pub fn note_stopped(hashes: impl IntoIterator<Item = [u8; 16]>) {
     STOPPED.write().get_or_insert_default().extend(hashes);
 }
 
-/// Whether `hash` was offered to everyone until its type was put on the list,
-/// so that asking for it is no guess.
+/// Whether `hash` was offered to everyone until lately, so that asking for it
+/// is no guess.
 pub fn was_offered(hash: &[u8; 16]) -> bool {
     STOPPED.read().as_ref().is_some_and(|stopped| stopped.contains(hash))
 }

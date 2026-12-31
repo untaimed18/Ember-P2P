@@ -117,6 +117,19 @@ fn default_web_services() -> Vec<crate::webservices::WebService> {
     }]
 }
 
+/// One of [`AppSettings::unopened_shares`]: the folder, and what limited its
+/// sharing, or it would come back shared whole.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UnopenedShare {
+    pub folder: String,
+    /// Its part of [`AppSettings::pending_folder_allowlists`].
+    #[serde(default)]
+    pub allowlists: std::collections::HashMap<String, Vec<String>>,
+    /// Its part of [`AppSettings::withheld_folder_files`].
+    #[serde(default)]
+    pub withheld: std::collections::HashMap<String, Vec<String>>,
+}
+
 fn default_filename_cleanups() -> String {
     crate::search::cleanup::DEFAULT_CLEANUP_STRINGS.to_string()
 }
@@ -2343,6 +2356,15 @@ pub struct AppSettings {
     /// Linux can run out of.
     #[serde(default = "default_true")]
     pub watch_shared_folders: bool,
+    /// Whether files OneDrive or its like keeps in shared folders are shared
+    /// (`sharing::cloud`). `None` until the user has been asked, the first time
+    /// there are any; they are left out until then.
+    #[serde(default)]
+    pub share_cloud_files: Option<bool>,
+    /// Folders that were shared, and that `emberd`'s config does not open: not
+    /// shared, and put back once it does, or in the desktop app. Backend-owned.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unopened_shares: Vec<UnopenedShare>,
 
     /// Register Ember to start when the user signs in. The OS entry is written
     /// when this changes, and a leftover one removed at launch while it is off.
@@ -3501,6 +3523,8 @@ impl Default for AppSettings {
             upload_quota_speed: default_upload_quota_speed(),
             hash_low_priority: true,
             watch_shared_folders: true,
+            share_cloud_files: None,
+            unopened_shares: Vec::new(),
             launch_at_login: false,
             start_hidden_at_login: true,
             remember_window_position: true,

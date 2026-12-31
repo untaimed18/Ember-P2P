@@ -5741,5 +5741,19 @@
   "feeds_items_never_shared_one": "{name} resta in questo feed ma non viene pubblicato, perché il suo tipo di file non viene mai condiviso, come scelto nelle Impostazioni.",
   "feeds_items_never_shared_other": "{count} file, tra cui {name}, restano in questo feed ma non vengono pubblicati, perché i loro tipi di file non vengono mai condivisi, come scelto nelle Impostazioni.",
   "feeds_publish_ask_never_shared_one": "{name} non verrà pubblicato, perché il suo tipo di file non viene mai condiviso, come scelto nelle Impostazioni. Resta nella tua copia del feed.",
-  "feeds_publish_ask_never_shared_other": "{count} file, tra cui {name}, non verranno pubblicati, perché i loro tipi di file non vengono mai condivisi, come scelto nelle Impostazioni. Restano nella tua copia del feed."
+  "feeds_publish_ask_never_shared_other": "{count} file, tra cui {name}, non verranno pubblicati, perché i loro tipi di file non vengono mai condivisi, come scelto nelle Impostazioni. Restano nella tua copia del feed.",
+  "transfers_failure_reason_finished_folder_offline": "La cartella dei file completati non era collegata all'avvio di Ember, e questo download potrebbe essere già completato lì. Collega l'unità e riavvia Ember. Se non hai più l'unità, annulla questo download e aggiungilo di nuovo.",
+  "error_transfers_finished_folder_away": "Questo download potrebbe essere già completato, ma Ember non riesce a raggiungere la cartella dei file completati per controllare. Collega la sua unità, poi riavvia Ember. Se non hai più l'unità, annulla il download e aggiungilo di nuovo.",
+  "error_transfers_finished_needs_restart": "Nella cartella dei file completati c'è un file con il nome e la dimensione di questo download. Riavvia Ember perché controlli se il download è già completato.",
+  "library_onedrive_question_one": "{count} file nelle tue cartelle condivise è sincronizzato da OneDrive o da un programma simile. Le versioni precedenti di Ember escludevano questi file. Condividerlo d'ora in poi?",
+  "library_onedrive_question_other": "{count} file nelle tue cartelle condivise sono sincronizzati da OneDrive o da un programma simile. Le versioni precedenti di Ember escludevano questi file. Condividerli d'ora in poi?",
+  "library_onedrive_share": "Condividi",
+  "library_onedrive_leave_out": "Escludi",
+  "library_onedrive_shared_toast": "Ember sta aggiungendo questi file alla Libreria",
+  "library_onedrive_left_out_toast": "Questi file restano esclusi. Puoi cambiarlo in Impostazioni → Libreria.",
+  "settings_share_onedrive": "Condividi i file sincronizzati da OneDrive e programmi simili",
+  "settings_share_onedrive_hint": "Vale per i file dentro le cartelle che condividi. I file salvati solo online non vengono mai condivisi.",
+  "error_sharing_onedrive_choice_failed": "Impossibile salvare la tua scelta: {detail}",
+  "library_unopened_shares_one": "{folder} non è condivisa, perché il file di configurazione di emberd non la indica. Aggiungila a shared o browse_under dentro [folders], poi riavvia emberd.",
+  "library_unopened_shares_other": "{count} cartelle non sono condivise, perché il file di configurazione di emberd non le indica ({folders}). Aggiungile a shared o browse_under dentro [folders], poi riavvia emberd."
 }

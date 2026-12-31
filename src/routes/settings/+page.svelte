@@ -190,7 +190,7 @@
   import { getEmberDiagnostics } from '$lib/api/ember';
   import { isShortcutLetter } from '$lib/shortcutKey';
   import { isServer } from '$lib/runtime';
-  import { binIsRecycleBin } from '$lib/platform';
+  import { binIsRecycleBin, isWindowsApp } from '$lib/platform';
   import { changePassword, logOut } from '$lib/runtime/web/session';
   import { readServerOverview, type ServerOverview } from '$lib/serverOverview';
   import { holdReload, isReloading } from '$lib/runtime/reloading';
@@ -4522,6 +4522,22 @@
                 ariaDescribedby="allow-shared-browse-hint"
               />
             </div>
+            {#if isWindowsApp()}
+              <div class="field toggle-row">
+                <div class="toggle-info">
+                  <label class="toggle-title" id="share-cloud-label" for="share-cloud-switch">{m.settings_share_onedrive()}</label>
+                  <span class="hint" id="share-cloud-hint">{m.settings_share_onedrive_hint()}</span>
+                </div>
+                <!-- Off while the Library has yet to ask, which is what it is. -->
+                <ToggleSwitch
+                  id="share-cloud-switch"
+                  checked={settings.share_cloud_files === true}
+                  onchange={(share) => { if (settings) settings.share_cloud_files = share; }}
+                  ariaLabelledby="share-cloud-label"
+                  ariaDescribedby="share-cloud-hint"
+                />
+              </div>
+            {/if}
             <div class="field">
               <label for="never-shared-extensions">{m.settings_never_shared_label()}</label>
               <div class="apply-input">

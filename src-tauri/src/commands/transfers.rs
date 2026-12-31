@@ -2043,6 +2043,9 @@ pub(crate) async fn start_download_to(
         _ if feed.is_some() || found_publicly => false,
         _ => known_friends_only(&state, &file_hash).await,
     };
+    // Said for good: a friend asked for it later, as one more source, does not
+    // make it a private one.
+    let is_public = found_publicly && feed.is_none() && friend_ember_hash.is_none();
 
     let transfer = Transfer {
         id: transfer_id.clone(),
@@ -2154,6 +2157,9 @@ pub(crate) async fn start_download_to(
                     crate::network::feed_direct::forget(&failed_id);
                 }
                 if let Ok(Some(_)) = revived {
+                    if is_public {
+                        note_found_publicly(&state, &failed_id).await;
+                    }
                     // A feed's download, asked for outside the feed: said to
                     // be there, as Transfers does not show it.
                     let in_feed = feed_folder.is_none() && was_feed_download;
@@ -2216,6 +2222,11 @@ pub(crate) async fn start_download_to(
     let (active_now, existing_id) = queued?;
     if let Some(existing_id) = existing_id {
         attach_link_web_sources(&state, &file_hash, web_sources).await;
+        // Found by a search now, unless it is one kept to friends already.
+        let private = state.transfer_manager.read().await.get_transfer(&existing_id).is_some_and(|t| t.friends_only);
+        if is_public && !private {
+            note_found_publicly(&state, &existing_id).await;
+        }
         // Accepting a friend's offer of it, or picking it in their files, makes
         // them a source of the one there is.
         if let Some(friend) = friend_ember_hash.filter(|_| feed.is_none()) {
@@ -2275,6 +2286,9 @@ pub(crate) async fn start_download_to(
     }
     // Before the network task is told, so the download's first run has them.
     attach_link_web_sources(&state, &file_hash, web_sources).await;
+    if is_public {
+        note_found_publicly(&state, &transfer_id).await;
+    }
 
     if feed.is_none() {
         let _ = app.emit("transfer-started", &persisted_transfer);
@@ -2509,6 +2523,101 @@ pub async fn pause_transfers_batch(
     }
 }
 
+/// Keep on record that a download was found by a search, so that it stays
+/// public whatever friends who have the file keep to theirs.
+async fn note_found_publicly(state: &AppState, transfer_id: &str) {
+    crate::network::note_found_publicly([transfer_id.to_string()]);
+    let (db, id) = (state.db.clone(), transfer_id.to_string());
+    db_blocking(move || {
+        if let Err(e) = db.note_download_found_publicly(&id) {
+            tracing::warn!("Could not save that download {id} was found by a search: {e}");
+        }
+    })
+    .await;
+}
+
+/// Of `ids`, the stopped downloads that may be finished already, with why
+/// Resume must not start them: Ember found neither part files nor the finished
+/// file at startup, while a folder for finished files could not be reached.
+/// Started over, one would download the whole file again. Those whose finished
+/// file is in none of the folders, all of them there now, are left out, and
+/// free to start over.
+async fn may_be_finished(state: &AppState, ids: &[String]) -> Vec<(String, String)> {
+    let code = crate::network::ed2k::transfer::TransferFailureCode::FinishedFolderOffline.as_code();
+    let rows: Vec<(String, String, u64)> = {
+        let manager = state.transfer_manager.read().await;
+        ids.iter()
+            .filter_map(|id| manager.get_transfer(id))
+            .filter(|t| {
+                matches!(t.status, TransferStatus::Stopped | TransferStatus::Paused)
+                    && t.failure_code.as_deref() == Some(code)
+            })
+            .map(|t| (t.id.clone(), t.file_name.clone(), t.total_size))
+            .collect()
+    };
+    if rows.is_empty() {
+        return Vec::new();
+    }
+    let folders = state.config.read().await.settings.download_folders();
+    let all: Vec<String> = rows.iter().map(|(id, ..)| id.clone()).collect();
+    // A share that does not answer is away too, and must not hold up a Resume
+    // of every other download.
+    let look = tokio::task::spawn_blocking(move || look_for_finished(&folders, rows));
+    let looked = tokio::time::timeout(FAILED_PARTIAL_CHECK_BUDGET, look).await.ok().and_then(Result::ok);
+    let held = looked.unwrap_or_else(|| all.iter().map(|id| (id.clone(), finished_folder_away())).collect());
+    let mut manager = state.transfer_manager.write().await;
+    for id in all.iter().filter(|id| !held.iter().any(|(held, _)| held == *id)) {
+        manager.set_failure_context(id, None, None, None);
+    }
+    held
+}
+
+fn finished_folder_away() -> String {
+    coded(
+        "transfers_finished_folder_away",
+        "This download may already be finished in the folder for finished files, which cannot be reached. Connect its drive, then restart Ember. If the drive is gone, cancel the download and add it again.",
+    )
+}
+
+/// The blocking half of [`may_be_finished`], for rows of id, file name and size.
+fn look_for_finished(
+    folders: &crate::storage::part_folders::DownloadFolders,
+    rows: Vec<(String, String, u64)>,
+) -> Vec<(String, String)> {
+    // Any folder ever chosen for finished files may have it, so one of those
+    // that is gone for good holds this up for good too: the text says how to
+    // give the download up. The `Downloads` of an earlier download folder is
+    // looked in as well, though not waited for.
+    let places = folders.finished_places();
+    let away = folders
+        .current_finished_places()
+        .iter()
+        .any(|place| place.is_direct() && !crate::storage::part_folders::folder_reachable(&place.dir));
+    rows.into_iter()
+        .filter_map(|(id, name, size)| {
+            if away {
+                return Some((id, finished_folder_away()));
+            }
+            let name = crate::security::sanitize_filename(&name);
+            let subdir = crate::storage::category_folders::completion_subdir(&id);
+            let found = places.iter().any(|place| {
+                let filed = subdir.iter().fold(place.dir.clone(), |dir, part| dir.join(part));
+                [filed, place.dir.clone()]
+                    .iter()
+                    .flat_map(|dir| crate::network::ed2k::transfer::published_names(dir, &name))
+                    .any(|path| std::fs::metadata(path).is_ok_and(|meta| meta.is_file() && meta.len() == size))
+            });
+            found.then(|| {
+                let why = coded(
+                    "transfers_finished_needs_restart",
+                    "A file of this name and size is in the folder for finished files. Restart Ember, and it checks whether this download is finished.",
+                );
+                (id, why)
+            })
+        })
+        .collect()
+}
+
 /// Of `ids`, those held for a folder that cannot be reached
 /// (`part_folders::start_over_if_held`), now set to start over in the
 /// folder new downloads start in, which is recorded as theirs: resuming one is how
@@ -2595,10 +2704,14 @@ pub async fn resume_transfers_batch(
             failed_resume_error.get_or_insert(e);
         }
     }
+    let finished = may_be_finished(&state, &transfer_ids).await;
     let transfer_ids: Vec<String> = transfer_ids
         .into_iter()
-        .filter(|id| !failed_ids.contains(id))
+        .filter(|id| !failed_ids.contains(id) && !finished.iter().any(|(held, _)| held == id))
         .collect();
+    if let Some((_, why)) = finished.into_iter().next() {
+        failed_resume_error.get_or_insert(why);
+    }
     let held_over = start_held_over(&state, &transfer_ids).await;
     let (outcome, rediscover) = {
         let mut manager = state.transfer_manager.write().await;
@@ -3267,6 +3380,9 @@ pub async fn resume_transfer(
     }
     if resume_failed_download(&app, &state, &transfer_id).await? {
         return Ok(());
+    }
+    if let Some((_, why)) = may_be_finished(&state, std::slice::from_ref(&transfer_id)).await.into_iter().next() {
+        return Err(why);
     }
     let held_over = !start_held_over(&state, std::slice::from_ref(&transfer_id))
         .await
@@ -4419,6 +4535,14 @@ pub async fn resume_all_transfers(
     app: crate::host::AppHandle,
     state: crate::host::State<'_, AppState>,
 ) -> Result<(), String> {
+    let stopped: Vec<String> = {
+        let manager = state.transfer_manager.read().await;
+        let waiting = |t: &&Transfer| matches!(t.status, TransferStatus::Stopped | TransferStatus::Paused);
+        manager.queue.iter().filter(waiting).map(|t| t.id.clone()).collect()
+    };
+    // Each goes on saying on its row why it waits.
+    let finished: std::collections::HashSet<String> =
+        may_be_finished(&state, &stopped).await.into_iter().map(|(id, _)| id).collect();
     let (outcome, rediscover) = {
         let mut manager = state.transfer_manager.write().await;
         // Every active row goes through `resume`, not only paused ones, so
@@ -4434,6 +4558,7 @@ pub async fn resume_all_transfers(
             .keys()
             .cloned()
             .chain(queued_ids.map(|t| t.id.clone()))
+            .filter(|id| !finished.contains(id))
             .collect();
         let rediscover = rows_needing_discovery(&manager, &resume_ids);
         (manager.resume_many(&resume_ids, false), rediscover)
@@ -5657,6 +5782,42 @@ mod ipc_lifecycle_tests {
             .await;
 
         assert!(!met.exists(), ".part.met must still be deleted if .part is missing");
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    /// Resume looks for the finished file of a download that may have finished
+    /// onto a drive that was away, and starts over only one that is nowhere.
+    #[test]
+    fn a_download_that_may_be_finished_is_not_started_over() {
+        let base = std::env::temp_dir().join(format!("ember-may-be-finished-{}", uuid::Uuid::new_v4()));
+        let finished = base.join("Finished");
+        std::fs::create_dir_all(&finished).unwrap();
+        std::fs::create_dir_all(base.join("dl")).unwrap();
+        std::fs::write(finished.join("film (1).mkv"), b"four").unwrap();
+        std::fs::write(finished.join("other.mkv"), b"another size").unwrap();
+        let folders = |completed: std::path::PathBuf| crate::storage::part_folders::DownloadFolders {
+            current: base.join("dl"),
+            previous: Vec::new(),
+            temp: None,
+            completed: Some(completed),
+            previous_completed: Vec::new(),
+        };
+        let rows = || ["film", "other", "gone"].map(|id| (id.to_string(), format!("{id}.mkv"), 4)).to_vec();
+        let held = |folders| {
+            let held = super::look_for_finished(&folders, rows());
+            held.into_iter().map(|(id, why)| (id, why.contains("needs_restart"))).collect::<Vec<_>>()
+        };
+        assert_eq!(held(folders(finished.clone())), [("film".to_string(), true)]);
+        #[cfg(windows)]
+        {
+            let unplugged = ('A'..='Z')
+                .rev()
+                .map(|letter| std::path::PathBuf::from(format!(r"{letter}:\Finished")))
+                .find(|folder| folder.parent().is_some_and(|root| !root.exists()))
+                .expect("a drive letter not in use");
+            let all = ["film", "other", "gone"].map(|id| (id.to_string(), false));
+            assert_eq!(held(folders(unplugged)), all, "none, while it cannot be told");
+        }
         let _ = std::fs::remove_dir_all(base);
     }
 

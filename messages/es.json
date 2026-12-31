@@ -5741,5 +5741,19 @@
   "feeds_items_never_shared_one": "{name} sigue en este feed, pero no se publica porque su tipo de archivo nunca se comparte, según los Ajustes.",
   "feeds_items_never_shared_other": "{count} archivos, entre ellos {name}, siguen en este feed, pero no se publican porque sus tipos de archivo nunca se comparten, según los Ajustes.",
   "feeds_publish_ask_never_shared_one": "{name} no se publicará porque su tipo de archivo nunca se comparte, según los Ajustes. Seguirá en tu propia copia del feed.",
-  "feeds_publish_ask_never_shared_other": "{count} archivos, entre ellos {name}, no se publicarán porque sus tipos de archivo nunca se comparten, según los Ajustes. Seguirán en tu propia copia del feed."
+  "feeds_publish_ask_never_shared_other": "{count} archivos, entre ellos {name}, no se publicarán porque sus tipos de archivo nunca se comparten, según los Ajustes. Seguirán en tu propia copia del feed.",
+  "transfers_failure_reason_finished_folder_offline": "La carpeta de archivos terminados no estaba conectada cuando se inició Ember, y puede que esta descarga ya esté terminada allí. Conecta la unidad y reinicia Ember. Si ya no tienes la unidad, cancela esta descarga y vuelve a añadirla.",
+  "error_transfers_finished_folder_away": "Puede que esta descarga ya esté terminada, pero Ember no puede acceder a la carpeta de archivos terminados para comprobarlo. Conecta su unidad y luego reinicia Ember. Si ya no tienes la unidad, cancela la descarga y vuelve a añadirla.",
+  "error_transfers_finished_needs_restart": "En la carpeta de archivos terminados hay un archivo con el nombre y el tamaño de esta descarga. Reinicia Ember para que compruebe si la descarga ya está terminada.",
+  "library_onedrive_question_one": "OneDrive o un programa similar sincroniza {count} archivo de tus carpetas compartidas. Las versiones anteriores de Ember omitían estos archivos. ¿Compartirlo a partir de ahora?",
+  "library_onedrive_question_other": "OneDrive o un programa similar sincroniza {count} archivos de tus carpetas compartidas. Las versiones anteriores de Ember omitían estos archivos. ¿Compartirlos a partir de ahora?",
+  "library_onedrive_share": "Compartir",
+  "library_onedrive_leave_out": "Omitir",
+  "library_onedrive_shared_toast": "Ember está añadiendo estos archivos a la Biblioteca",
+  "library_onedrive_left_out_toast": "Estos archivos se omiten. Puedes cambiarlo en Ajustes → Biblioteca.",
+  "settings_share_onedrive": "Compartir archivos sincronizados por OneDrive y programas similares",
+  "settings_share_onedrive_hint": "Se aplica a los archivos que están dentro de las carpetas que compartes. Los archivos guardados solo en línea nunca se comparten.",
+  "error_sharing_onedrive_choice_failed": "No se pudo guardar tu elección: {detail}",
+  "library_unopened_shares_one": "{folder} no se comparte porque el archivo de configuración de emberd no la indica. Añádela a shared o browse_under dentro de [folders] y luego reinicia emberd.",
+  "library_unopened_shares_other": "{count} carpetas no se comparten porque el archivo de configuración de emberd no las indica ({folders}). Añádelas a shared o browse_under dentro de [folders] y luego reinicia emberd."
 }

@@ -2595,9 +2595,68 @@ fn take_rows_under(index: &mut LocalIndex, removed: &[String], active: &[String]
 /// Safe while one runs: a hash finishing for a row that is gone is dropped.
 /// The caller reconciles. Whether there were any.
 async fn withdraw_rows_under(state: &AppState, removed: &[String], active: &[String]) -> bool {
+    withdraw_rows(state, |index| take_rows_under(index, removed, active)).await
+}
+
+/// The files synced by OneDrive or its like are not to be shared any more:
+/// take them out of the Library and off the network now, whatever a scan is
+/// doing or cannot read, and once more when the one running is over, which may
+/// have listed them before.
+pub(crate) async fn withdraw_cloud_files(app: crate::host::AppHandle) {
+    let state = app.state::<AppState>();
+    withdraw_cloud_files_once(&app, &state).await;
+    let _scan = state.scan_coordination.lock().await;
+    if state.bw_shutdown.load(Ordering::Acquire) {
+        return;
+    }
+    if crate::sharing::cloud::leaves_out() {
+        withdraw_cloud_files_once(&app, &state).await;
+        return;
+    }
+    // Shared again meanwhile: what this took out is for a scan to list.
+    let shared = state.config.read().await.settings.shared_folders.iter().map(std::path::PathBuf::from).collect();
+    queue_rescan(&app, shared);
+}
+
+/// One pass of [`withdraw_cloud_files`]. Asks the disk about every file.
+async fn withdraw_cloud_files_once(app: &crate::host::AppHandle, state: &AppState) {
+    let (paths, roots) = {
+        let roots = state.config.read().await.settings.shared_folders.clone();
+        let index = state.local_index.read().await;
+        (index.all_files().iter().map(|file| file.path.clone()).collect::<Vec<_>>(), roots)
+    };
+    let held = tokio::task::spawn_blocking(move || crate::sharing::cloud::held_among(paths, &roots)).await;
+    let held: HashSet<String> = held.unwrap_or_default().into_iter().collect();
+    let mut public = HashSet::new();
+    withdraw_rows(state, |index| {
+        let taken: Vec<FileInfo> = index.all_files().iter().filter(|file| held.contains(&file.path)).cloned().collect();
+        index.remove_files_where(|file| held.contains(&file.path));
+        let hashes: Vec<String> =
+            taken.iter().filter(|file| file.is_public_listable()).map(|file| file.hash.clone()).collect();
+        let gone = hashes_no_longer_offered(index, &hashes);
+        public.extend(gone.iter().filter_map(|hash| <[u8; 16]>::try_from(hex::decode(hash).ok()?).ok()));
+        taken
+    })
+    .await;
+    // Sent with none too: a channel library has files the Library does not.
+    let command = NetworkCommand::WithdrawNeverShared { hashes: public };
+    if let Err(error) = bounded_send(&state.network_tx, command).await {
+        warn!("The network was not told at once of the files taken out: {error}");
+    }
+    if held.is_empty() {
+        return;
+    }
+    info!("Took {} file(s) synced by OneDrive or a similar program out of the Library", held.len());
+    let _ = app.emit("shared-files-changed", serde_json::json!({ "phase": "cloud-files" }));
+    reconcile_shared_files_best_effort(&state.network_tx).await;
+}
+
+/// Take the rows `take` takes out of the index off everything else that has
+/// them. Whether there were any.
+async fn withdraw_rows(state: &AppState, take: impl FnOnce(&mut LocalIndex) -> Vec<FileInfo>) -> bool {
     let (fresh_hashes, unpublish) = {
         let mut index = state.local_index.write().await;
-        let taken = take_rows_under(&mut index, removed, active);
+        let taken = take(&mut index);
         if taken.is_empty() {
             return false;
         }
@@ -7923,6 +7982,18 @@ pub async fn resume_normal_sharing(
 pub async fn get_online_only_count(state: crate::host::State<'_, AppState>) -> Result<usize, String> {
     let folders = state.config.read().await.settings.shared_folders.clone();
     Ok(crate::sharing::indexer::online_only_in(&folders))
+}
+
+/// How many files OneDrive or its like keeps in shared folders the last scans
+/// left out, while the user has not said whether to share them; 0 once they
+/// have.
+#[ember_macros::command]
+pub async fn get_cloud_files_to_ask_about(state: crate::host::State<'_, AppState>) -> Result<usize, String> {
+    let settings = &state.config.read().await.settings;
+    if settings.share_cloud_files.is_some() {
+        return Ok(0);
+    }
+    Ok(crate::sharing::cloud::left_out_in(&settings.shared_folders))
 }
 
 /// Walk folders the user has just re-approved.

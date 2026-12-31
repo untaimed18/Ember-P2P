@@ -5741,5 +5741,19 @@
   "feeds_items_never_shared_one": "{name} reste dans ce flux mais n’est pas publié, car son type de fichier n’est jamais partagé, d’après les Paramètres.",
   "feeds_items_never_shared_other": "{count} fichiers, dont {name}, restent dans ce flux mais ne sont pas publiés, car leurs types de fichiers ne sont jamais partagés, d’après les Paramètres.",
   "feeds_publish_ask_never_shared_one": "{name} ne sera pas publié, car son type de fichier n’est jamais partagé, d’après les Paramètres. Il reste dans votre propre copie du flux.",
-  "feeds_publish_ask_never_shared_other": "{count} fichiers, dont {name}, ne seront pas publiés, car leurs types de fichiers ne sont jamais partagés, d’après les Paramètres. Ils restent dans votre propre copie du flux."
+  "feeds_publish_ask_never_shared_other": "{count} fichiers, dont {name}, ne seront pas publiés, car leurs types de fichiers ne sont jamais partagés, d’après les Paramètres. Ils restent dans votre propre copie du flux.",
+  "transfers_failure_reason_finished_folder_offline": "Le dossier des fichiers terminés n'était pas connecté au démarrage d'Ember, et ce téléchargement y est peut-être déjà terminé. Connectez le lecteur et redémarrez Ember. Si vous n'avez plus ce lecteur, annulez ce téléchargement et ajoutez-le de nouveau.",
+  "error_transfers_finished_folder_away": "Ce téléchargement est peut-être déjà terminé, mais Ember ne peut pas accéder au dossier des fichiers terminés pour le vérifier. Connectez son lecteur, puis redémarrez Ember. Si vous n'avez plus ce lecteur, annulez le téléchargement et ajoutez-le de nouveau.",
+  "error_transfers_finished_needs_restart": "Le dossier des fichiers terminés contient un fichier du même nom et de la même taille que ce téléchargement. Redémarrez Ember pour qu'il vérifie si le téléchargement est déjà terminé.",
+  "library_onedrive_question_one": "{count} fichier de vos dossiers partagés est synchronisé par OneDrive ou un programme similaire. Les versions précédentes d'Ember laissaient ces fichiers de côté. Le partager désormais ?",
+  "library_onedrive_question_other": "{count} fichiers de vos dossiers partagés sont synchronisés par OneDrive ou un programme similaire. Les versions précédentes d'Ember laissaient ces fichiers de côté. Les partager désormais ?",
+  "library_onedrive_share": "Partager",
+  "library_onedrive_leave_out": "Laisser de côté",
+  "library_onedrive_shared_toast": "Ember ajoute ces fichiers à la Bibliothèque",
+  "library_onedrive_left_out_toast": "Ces fichiers sont laissés de côté. Vous pouvez changer cela dans Paramètres → Bibliothèque.",
+  "settings_share_onedrive": "Partager les fichiers synchronisés par OneDrive et des programmes similaires",
+  "settings_share_onedrive_hint": "S'applique aux fichiers situés dans les dossiers que vous partagez. Les fichiers stockés uniquement en ligne ne sont jamais partagés.",
+  "error_sharing_onedrive_choice_failed": "Votre choix n'a pas pu être enregistré : {detail}",
+  "library_unopened_shares_one": "{folder} n'est pas partagé, car le fichier de configuration d'emberd ne l'indique pas. Ajoutez-le à shared ou browse_under dans [folders], puis redémarrez emberd.",
+  "library_unopened_shares_other": "{count} dossiers ne sont pas partagés, car le fichier de configuration d'emberd ne les indique pas ({folders}). Ajoutez-les à shared ou browse_under dans [folders], puis redémarrez emberd."
 }

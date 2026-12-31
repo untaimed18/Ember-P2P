@@ -1091,6 +1091,11 @@ export interface AppSettings {
   /** Share each download as it finishes. Parts of running downloads are
    *  shared either way. */
   share_completed_downloads: boolean;
+  /** Whether files OneDrive or its like syncs in shared folders are shared;
+   *  `null` until the Library has asked, and left out until then. */
+  share_cloud_files: boolean | null;
+  /** Folders emberd's config does not open, so not shared for now. */
+  unopened_shares?: { folder: string }[];
   /** File types never shared, by the end of their name: `nfo|txt|url`. */
   never_shared_extensions: string;
   /** Globally prioritize first/last part of every download for faster preview. */

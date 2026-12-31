@@ -1012,24 +1012,38 @@ pub(super) async fn library_changed(
     stop_serving(socket, state, db, app_handle, stopped).await;
 }
 
-/// The list of file types that are never shared changed: whatever is being
-/// sent out of a library of ours whose type is on it stops. A file the user
-/// sent someone is not out of a library, and goes on.
+/// What may be shared changed, by the list of file types never shared or for
+/// synced files (`sharing::cloud`): whatever is being sent out of a library of
+/// ours that may not be stops. A file the user sent someone is not out of a
+/// library, and goes on.
 pub(super) async fn never_shared_changed(
     socket: &UdpSocket,
     state: &mut NetworkState,
     db: &Arc<Database>,
     app_handle: &crate::host::AppHandle,
 ) {
-    let stopped: Vec<[u8; 16]> = state
+    let serving: Vec<([u8; 16], String, String, Vec<String>)> = state
         .room_library
         .serving
-        .keys()
-        .filter(|id| {
-            state.xfer_send.get(*id).is_some_and(|send| crate::sharing::never_shared::is_never_shared(&send.name))
+        .iter()
+        .filter_map(|(id, (_, folders))| {
+            let send = state.xfer_send.get(id)?;
+            Some((*id, send.name.clone(), send.path.to_string_lossy().into_owned(), folders.clone()))
         })
-        .copied()
         .collect();
+    // Off the loop: it asks the disk.
+    let stopped: Vec<[u8; 16]> = tokio::task::spawn_blocking(move || {
+        serving
+            .into_iter()
+            .filter(|(_, name, path, folders)| {
+                crate::sharing::never_shared::is_never_shared(name)
+                    || !crate::sharing::cloud::held_among(vec![path.clone()], folders).is_empty()
+            })
+            .map(|(id, ..)| id)
+            .collect()
+    })
+    .await
+    .unwrap_or_default();
     stop_serving(socket, state, db, app_handle, stopped).await;
 }
 
@@ -1372,10 +1386,19 @@ async fn apply_work(
             state.room_library.preparing.remove(&xfer_id);
             // Asked again now the file is ready: the library may have closed,
             // lost the file's folder, its type been put on the list of those
-            // never shared, the member been banned, or we left, while it was
-            // hashed.
+            // never shared, or synced files been left out, the member been
+            // banned, or we left, while it was hashed.
+            let held = {
+                let (path, folders) = (offer.path.to_string_lossy().into_owned(), folders.clone());
+                tokio::task::spawn_blocking(move || {
+                    !crate::sharing::cloud::held_among(vec![path], &folders).is_empty()
+                })
+                .await
+                .unwrap_or(true)
+            };
             let room = cached_channel_view(state, db, channel_id).map(|view| view.row);
-            let still = !crate::sharing::never_shared::is_never_shared(&offer.name)
+            let still = !held
+                && !crate::sharing::never_shared::is_never_shared(&offer.name)
                 && crate::sharing::room_library::get(&hex::encode(channel_id)).serves_from(&folders)
                 && room.is_some_and(|row| room_allows_library(state, db, &row, channel_id))
                 && channel_member_on_roster(state, db, channel_id, &peer);

@@ -19,6 +19,12 @@ impl Database {
                 path TEXT NOT NULL,
                 added_at INTEGER NOT NULL,
                 PRIMARY KEY (channel_id, path)
+            );
+            CREATE TABLE IF NOT EXISTS room_library_folders_aside (
+                channel_id TEXT NOT NULL,
+                path TEXT NOT NULL,
+                added_at INTEGER NOT NULL,
+                PRIMARY KEY (channel_id, path)
             );",
         )?;
         Ok(())
@@ -111,6 +117,59 @@ impl Database {
         Ok((removed, library))
     }
 
+    /// Take a folder `emberd`'s config does not open out of the room's library,
+    /// kept for [`Self::take_room_library_folders_back`].
+    #[cfg_attr(not(feature = "server"), allow(dead_code))]
+    pub fn set_room_library_folder_aside(&self, channel_id: &str, path: &str) -> anyhow::Result<()> {
+        let channel_id = channel_id.to_ascii_lowercase();
+        let conn = self.conn.lock();
+        Self::ensure_room_library_locked(&conn)?;
+        let tx = conn.unchecked_transaction()?;
+        tx.execute(
+            "INSERT OR IGNORE INTO room_library_folders_aside (channel_id, path, added_at)
+             SELECT channel_id, path, added_at FROM room_library_folders WHERE channel_id = ?1 AND path = ?2",
+            params![channel_id, path],
+        )?;
+        tx.execute("DELETE FROM room_library_folders WHERE channel_id = ?1 AND path = ?2", params![channel_id, path])?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// The folders set aside, of every room.
+    pub fn room_library_folders_aside(&self) -> anyhow::Result<Vec<String>> {
+        let conn = self.conn.lock();
+        Self::ensure_room_library_locked(&conn)?;
+        let mut stmt = conn.prepare("SELECT DISTINCT path FROM room_library_folders_aside")?;
+        let rows = stmt.query_map([], |row| row.get(0))?.collect::<Result<_, _>>()?;
+        Ok(rows)
+    }
+
+    /// Put the folders set aside that `allowed` lets back in their libraries.
+    /// Before the libraries are loaded.
+    pub fn take_room_library_folders_back(&self, allowed: impl Fn(&str) -> bool) -> anyhow::Result<()> {
+        let conn = self.conn.lock();
+        Self::ensure_room_library_locked(&conn)?;
+        let tx = conn.unchecked_transaction()?;
+        let aside: Vec<(String, String)> = {
+            let mut stmt = tx.prepare("SELECT channel_id, path FROM room_library_folders_aside")?;
+            let rows = stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?.collect::<Result<_, _>>()?;
+            rows
+        };
+        for (channel_id, path) in aside.iter().filter(|(_, path)| allowed(path)) {
+            tx.execute(
+                "INSERT OR IGNORE INTO room_library_folders (channel_id, path, added_at)
+                 SELECT channel_id, path, added_at FROM room_library_folders_aside WHERE channel_id = ?1 AND path = ?2",
+                params![channel_id, path],
+            )?;
+            tx.execute(
+                "DELETE FROM room_library_folders_aside WHERE channel_id = ?1 AND path = ?2",
+                params![channel_id, path],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
     /// The room's library goes with the room. The caller writes the empty
     /// library through to the registry once its transaction commits.
     pub(super) fn delete_room_library_locked(conn: &Connection, channel_id: &str) -> anyhow::Result<()> {
@@ -118,6 +177,7 @@ impl Database {
         let channel_id = channel_id.to_ascii_lowercase();
         conn.execute("DELETE FROM room_library_rooms WHERE channel_id = ?1", params![channel_id])?;
         conn.execute("DELETE FROM room_library_folders WHERE channel_id = ?1", params![channel_id])?;
+        conn.execute("DELETE FROM room_library_folders_aside WHERE channel_id = ?1", params![channel_id])?;
         Ok(())
     }
 }
@@ -148,14 +208,25 @@ mod tests {
         let (removed, library) = db.remove_room_library_folder(ROOM, "/A").unwrap();
         assert!(!removed, "named exactly as stored");
         assert_eq!(library.folders.len(), 2);
+        // Set aside, and back in its place once it may be.
+        db.set_room_library_folder_aside(ROOM, "/a").unwrap();
+        assert_eq!(db.room_library(ROOM).unwrap().folders, vec!["/b".to_string()]);
+        assert_eq!(db.room_library_folders_aside().unwrap(), vec!["/a".to_string()]);
+        db.take_room_library_folders_back(|path| path != "/a").unwrap();
+        assert_eq!(db.room_library(ROOM).unwrap().folders, vec!["/b".to_string()]);
+        db.take_room_library_folders_back(|_| true).unwrap();
+        assert_eq!(db.room_library(ROOM).unwrap().folders, vec!["/a".to_string(), "/b".to_string()]);
+
         let (removed, library) = db.remove_room_library_folder(ROOM, "/a").unwrap();
         assert!(removed);
         assert_eq!(library.folders, vec!["/b".to_string()]);
 
+        db.set_room_library_folder_aside(ROOM, "/b").unwrap();
         {
             let conn = db.conn.lock();
             Database::delete_room_library_locked(&conn, ROOM).unwrap();
         }
+        db.take_room_library_folders_back(|_| true).unwrap();
         assert_eq!(db.room_library(ROOM).unwrap(), RoomLibrary::default());
         assert!(db.room_libraries().unwrap().is_empty());
         crate::sharing::room_library::set(ROOM, RoomLibrary::default());

@@ -585,13 +585,25 @@ pub(crate) fn is_hidden(_metadata: &std::fs::Metadata) -> bool {
 
 /// A file whose contents are not on this computer, only its name: reading one
 /// makes OneDrive download it, so hashing a folder of them would fetch it all.
+///
+/// `RECALL_ON_OPEN` only beside the mark such a file has: Windows gives the
+/// same bit to any file with extended attributes, which other programs add, and
+/// taken for online only those went from the Library.
 #[cfg(target_os = "windows")]
 pub(crate) fn is_online_only(metadata: &std::fs::Metadata) -> bool {
     use std::os::windows::fs::MetadataExt;
+    metadata.is_file() && attributes_say_online_only(metadata.file_attributes())
+}
+
+#[cfg(target_os = "windows")]
+fn attributes_say_online_only(attributes: u32) -> bool {
+    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+    const FILE_ATTRIBUTE_OFFLINE: u32 = 0x1000;
     const FILE_ATTRIBUTE_RECALL_ON_OPEN: u32 = 0x4_0000;
     const FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS: u32 = 0x40_0000;
-    metadata.is_file()
-        && metadata.file_attributes() & (FILE_ATTRIBUTE_RECALL_ON_OPEN | FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS) != 0
+    attributes & FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS != 0
+        || (attributes & FILE_ATTRIBUTE_RECALL_ON_OPEN != 0
+            && attributes & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_OFFLINE) != 0)
 }
 
 #[cfg(not(target_os = "windows"))]
@@ -608,8 +620,8 @@ fn refuse_online_only(path: &Path, metadata: &std::fs::Metadata) -> anyhow::Resu
 }
 
 /// Answers for a path without a walk what the walk would: whether it, or a
-/// folder between it and its shared root, is hidden and was not chosen by name.
-/// Blocking.
+/// folder between it and its shared root, is hidden and was not chosen by name,
+/// or is left out for being kept in the cloud (`sharing::cloud`). Blocking.
 pub(crate) struct HiddenPaths {
     roots: Vec<String>,
     scopes: DiscoveryScopes,
@@ -633,10 +645,20 @@ impl HiddenPaths {
         };
         let scope = self.scopes.for_root(root);
         let hidden = |at: &Path| {
-            std::fs::symlink_metadata(at).is_ok_and(|metadata| is_hidden(&metadata))
-                && !scope.is_some_and(|scope| scope.names(&normalize_path_key(&at.to_string_lossy())))
+            std::fs::symlink_metadata(at).is_ok_and(|metadata| {
+                crate::sharing::cloud::holds(&metadata)
+                    || (is_hidden(&metadata)
+                        && !scope.is_some_and(|scope| scope.names(&normalize_path_key(&at.to_string_lossy()))))
+            })
         };
         let root_key = normalize_path_key(root);
+        let root_held = *self
+            .folders
+            .entry(std::path::PathBuf::from(root))
+            .or_insert_with(|| crate::sharing::cloud::holds_folder(Path::new(root)));
+        if root_held {
+            return true;
+        }
         let below_root = path
             .ancestors()
             .skip(1)
@@ -646,6 +668,48 @@ impl HiddenPaths {
             || below_root.into_iter().any(|at| *self.folders.entry(at.to_path_buf()).or_insert_with(|| hidden(at)))
     }
 }
+
+/// How many files at `path`, or in the folder it is, a walk would list if they
+/// were not kept in the cloud: those on this computer. Counting stops at
+/// [`MAX_COUNTED_IN_CLOUD`], enough for a question about them. Blocking.
+#[cfg(target_os = "windows")]
+fn local_files_in(path: &Path, metadata: &std::fs::Metadata) -> usize {
+    let counts = |path: &Path, metadata: &std::fs::Metadata| {
+        !is_online_only(metadata) && !is_excluded_share_file_name(path) && shareable_size(metadata.len())
+    };
+    if !metadata.is_dir() {
+        return usize::from(counts(path, metadata));
+    }
+    let mut count = 0;
+    let mut looked_at = 0usize;
+    let mut folders = vec![path.to_path_buf()];
+    while let Some(folder) = folders.pop() {
+        for entry in std::fs::read_dir(&folder).into_iter().flatten().flatten() {
+            looked_at += 1;
+            if count >= MAX_COUNTED_IN_CLOUD || looked_at >= MAX_COUNTED_IN_CLOUD * 10 || walk_stopped() {
+                return count;
+            }
+            let Ok(metadata) = entry.metadata() else {
+                continue;
+            };
+            if metadata.is_symlink() || walk_skips_metadata(&metadata) || is_hidden(&metadata) {
+                continue;
+            }
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if metadata.is_dir() {
+                if !crate::sharing::is_index_skip_dir_name(&name) && !crate::sharing::is_private_receive_dir_name(&name) {
+                    folders.push(entry.path());
+                }
+            } else if counts(&entry.path(), &metadata) {
+                count += 1;
+            }
+        }
+    }
+    count
+}
+
+#[cfg(target_os = "windows")]
+const MAX_COUNTED_IN_CLOUD: usize = 10_000;
 
 /// How many online-only files the last walk of each folder left out.
 fn online_only_seen() -> &'static parking_lot::Mutex<std::collections::HashMap<String, usize>> {
@@ -937,6 +1001,7 @@ impl FileIndexer {
             };
         }
         if private_receive_dir_on_the_way(&below)
+            || crate::sharing::cloud::holds_folder(root)
             || crate::sharing::feed_downloads::walk_passes_feeds_dir(root, path)
             || crate::sharing::room_library::holds(path)
             || is_excluded_share_location(path)
@@ -956,6 +1021,7 @@ impl FileIndexer {
         let skips = |at: &Path, metadata: &std::fs::Metadata| {
             metadata.is_symlink()
                 || walk_skips_metadata(metadata)
+                || crate::sharing::cloud::holds(metadata)
                 || (is_hidden(metadata)
                     && !scope.is_some_and(|scope| scope.names(&normalize_path_key(&at.to_string_lossy()))))
         };
@@ -1131,7 +1197,22 @@ impl FileIndexer {
             };
         }
 
+        // A complete listing with nothing in it, so what was listed goes.
+        #[cfg(target_os = "windows")]
+        if crate::sharing::cloud::holds_folder(path) {
+            let count = match std::fs::symlink_metadata(path) {
+                Ok(metadata) if crate::sharing::cloud::asking() => local_files_in(path, &metadata),
+                _ => 0,
+            };
+            info!("Left out {dir}, which OneDrive or a similar program syncs");
+            crate::sharing::cloud::note_left_out(dir, count, false);
+            online_only_seen().lock().remove(&normalize_path_key(dir));
+            return DiscoveryResult::default();
+        }
+
         let online_only = std::cell::RefCell::new(Vec::<String>::new());
+        // What `sharing::cloud` leaves out, each with how many files it is.
+        let in_cloud = std::cell::RefCell::new(Vec::<(String, usize)>::new());
 
         // Returns false when `directory` cannot be listed.
         let enqueue_children = |directory: &Path,
@@ -1186,9 +1267,23 @@ impl FileIndexer {
                         if walk_skips_metadata(&metadata) {
                             continue;
                         }
-                        if hidden || online {
+                        let cloud = crate::sharing::cloud::holds(&metadata);
+                        if hidden || online || cloud {
                             let key = normalize_path_key(&entry_path.to_string_lossy());
                             if hidden && !scope.is_some_and(|scope| scope.names(&key)) {
+                                continue;
+                            }
+                            if cloud {
+                                let wanted = scope.is_none_or(|scope| {
+                                    if file_type.is_dir() { scope.admits_dir(&key) } else { scope.admits_file(&key) }
+                                });
+                                if wanted
+                                    && crate::sharing::cloud::asking()
+                                    && cursor.is_none_or(|value| key.as_str() > value)
+                                {
+                                    let count = local_files_in(&entry_path, &metadata);
+                                    in_cloud.borrow_mut().push((key, count));
+                                }
                                 continue;
                             }
                             if online {
@@ -1411,6 +1506,11 @@ impl FileIndexer {
                 info!("Left out {count} files in {dir} that are not on this computer");
                 seen.insert(key, count);
             }
+        }
+        {
+            let on_page = |key: &str| next_cursor.as_deref().is_none_or(|end| key <= end);
+            let count = in_cloud.borrow().iter().filter(|(key, _)| on_page(key)).map(|(_, count)| count).sum();
+            crate::sharing::cloud::note_left_out(dir, count, cursor.is_some());
         }
         DiscoveryResult {
             files,
@@ -2395,6 +2495,37 @@ mod tests {
     /// shared folder, not on an event, not on hydration, and not even when it
     /// is listed as a shared folder itself, unlike the private receive
     /// folders above.
+    /// Extended attributes share a bit with files that are only online, and any
+    /// program may add them to a file that is here.
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn a_file_with_extended_attributes_is_not_online_only() {
+        const ARCHIVE: u32 = 0x20;
+        assert!(!attributes_say_online_only(ARCHIVE));
+        assert!(!attributes_say_online_only(ARCHIVE | 0x4_0000), "extended attributes alone");
+        assert!(attributes_say_online_only(ARCHIVE | 0x4_0000 | 0x400));
+        assert!(attributes_say_online_only(ARCHIVE | 0x4_0000 | 0x1000));
+        assert!(attributes_say_online_only(ARCHIVE | 0x40_0000));
+        assert!(!attributes_say_online_only(ARCHIVE | 0x400), "synced, and here");
+    }
+
+    /// What the question about cloud files counts: files that would be listed.
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn files_in_a_cloud_folder_are_counted_as_a_walk_would_list_them() {
+        let dir = std::env::temp_dir().join(format!("ember-cloud-files-{:016x}", rand::random::<u64>()));
+        std::fs::create_dir_all(dir.join("In").join(".ssh")).unwrap();
+        for file in ["a.mkv", "In/b.mkv", "In/c.part", "In/.ssh/key.txt"] {
+            std::fs::write(dir.join(file), b"x").unwrap();
+        }
+        std::fs::write(dir.join("empty.mkv"), b"").unwrap();
+        let count = |path: &Path| local_files_in(path, &std::fs::symlink_metadata(path).unwrap());
+        assert_eq!(count(&dir), 2);
+        assert_eq!(count(&dir.join("a.mkv")), 1);
+        assert_eq!(count(&dir.join("empty.mkv")), 0);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
     #[test]
     fn room_library_folders_are_never_walked_for_sharing() {
         let root = scratch_tree("room-library");

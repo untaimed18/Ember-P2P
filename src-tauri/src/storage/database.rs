@@ -114,6 +114,7 @@ fn persisted_failure_code(code: &str) -> Option<TransferFailureCode> {
         F::DownloadFolderUnavailable,
         F::DownloadFolderBusy,
         F::PartFolderOffline,
+        F::FinishedFolderOffline,
         F::PartFilesRemoved,
         F::EmberPinCorrupt,
         F::AichPinCorrupt,
@@ -6050,6 +6051,37 @@ impl Database {
         )?;
         let mut stmt = conn.prepare("SELECT transfer_id, friend_hash FROM transfer_friends")?;
         let rows = stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?.collect::<rusqlite::Result<_>>()?;
+        Ok(rows)
+    }
+
+    fn ensure_found_publicly_locked(conn: &Connection) -> anyhow::Result<()> {
+        conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS transfers_found_publicly (transfer_id TEXT PRIMARY KEY NOT NULL);",
+        )?;
+        Ok(())
+    }
+
+    /// The download `transfer_id` was found by a search, so it is public.
+    pub fn note_download_found_publicly(&self, transfer_id: &str) -> anyhow::Result<()> {
+        let conn = self.conn.lock();
+        Self::ensure_found_publicly_locked(&conn)?;
+        conn.execute(
+            "INSERT OR IGNORE INTO transfers_found_publicly (transfer_id) VALUES (?1)",
+            params![transfer_id],
+        )?;
+        Ok(())
+    }
+
+    /// The downloads found by a search. Rows no download has are dropped.
+    pub fn downloads_found_publicly(&self) -> anyhow::Result<Vec<String>> {
+        let conn = self.conn.lock();
+        Self::ensure_found_publicly_locked(&conn)?;
+        conn.execute(
+            "DELETE FROM transfers_found_publicly WHERE transfer_id NOT IN (SELECT id FROM transfers)",
+            [],
+        )?;
+        let mut stmt = conn.prepare("SELECT transfer_id FROM transfers_found_publicly")?;
+        let rows = stmt.query_map([], |row| row.get(0))?.collect::<rusqlite::Result<_>>()?;
         Ok(rows)
     }
 
@@ -20065,27 +20097,34 @@ impl Database {
 
     /// Where catch-up starts in a room no reply has carried us through yet: the
     /// newest line held, or 0, which asks for the room's latest lines, when
-    /// everything held was said since we joined.
+    /// everything held was said since we joined and we joined at `new_since` or
+    /// later. Joined before that, it is the oldest line held: the latest lines
+    /// alone would leave out what was said between those held and them, and
+    /// nothing would ever ask for it.
     ///
     /// The newest line alone put a new member who spoke first, or heard one
     /// live line, up to date from that moment, and what had been said before
     /// they came was never asked for. The slack is for lines sent just before
     /// we joined that reached us as live ones.
-    pub fn channel_catch_up_start(&self, channel_id: &str) -> anyhow::Result<i64> {
-        let holds_history: bool = {
+    pub fn channel_catch_up_start(&self, channel_id: &str, new_since: i64) -> anyhow::Result<i64> {
+        let (oldest, joined): (Option<i64>, i64) = {
             let conn = self.conn.lock();
             conn.query_row(
-                "SELECT EXISTS(SELECT 1 FROM channel_messages m
-                     JOIN channels c ON c.channel_id = m.channel_id
-                     WHERE m.channel_id = ?1 AND m.timestamp < c.joined_at - ?2)",
-                params![channel_id, crate::network::ember::channel::CHANNEL_GOSSIP_RELAY_FRESH_SECS],
-                |row| row.get(0),
+                "SELECT MIN(m.timestamp), COALESCE((SELECT joined_at FROM channels WHERE channel_id = ?1), 0)
+                 FROM channel_messages m WHERE m.channel_id = ?1",
+                params![channel_id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
             )?
         };
-        if holds_history {
+        let Some(oldest) = oldest else {
+            return Ok(0);
+        };
+        if oldest < joined.saturating_sub(crate::network::ember::channel::CHANNEL_GOSSIP_RELAY_FRESH_SECS) {
             self.latest_channel_message_timestamp(channel_id)
-        } else {
+        } else if joined >= new_since {
             Ok(0)
+        } else {
+            Ok(oldest.max(0))
         }
     }
 
@@ -25877,7 +25916,8 @@ mod tests {
         db.insert_channel(&channel, &"ee".repeat(32), "Room", "public", false, None, None)
             .unwrap();
         let joined = db.get_channel(&channel).unwrap().unwrap().joined_at;
-        assert_eq!(db.channel_catch_up_start(&channel).unwrap(), 0, "an empty room");
+        assert_eq!(db.channel_catch_up_start(&channel, joined).unwrap(), 0, "an empty room");
+        assert_eq!(db.channel_catch_up_start(&channel, joined + 1).unwrap(), 0, "nothing held, nothing to go on from");
         let line = |id: u8, at: i64| {
             db.insert_channel_message(
                 &channel,
@@ -25893,9 +25933,15 @@ mod tests {
         };
         line(1, joined + 5);
         line(2, joined - 60);
-        assert_eq!(db.channel_catch_up_start(&channel).unwrap(), 0, "only what was said as we came");
+        assert_eq!(db.channel_catch_up_start(&channel, joined).unwrap(), 0, "only what was said as we came");
+        assert_eq!(
+            db.channel_catch_up_start(&channel, joined + 1).unwrap(),
+            joined - 60,
+            "joined in an earlier run: on from what is held, or what lies between is never asked for"
+        );
         line(3, joined - 86_400);
-        assert_eq!(db.channel_catch_up_start(&channel).unwrap(), joined + 5);
+        assert_eq!(db.channel_catch_up_start(&channel, joined).unwrap(), joined + 5);
+        assert_eq!(db.channel_catch_up_start(&channel, joined + 1).unwrap(), joined + 5);
         drop_scratch_db(db, path);
     }
 
@@ -32875,6 +32921,10 @@ mod tests {
             db.set_transfer_friend(transfer, who).unwrap();
         }
         assert_eq!(db.transfer_friends().unwrap(), vec![("t1".to_string(), friend.clone())]);
+        for transfer in ["t2", "t2", "t3"] {
+            db.note_download_found_publicly(transfer).unwrap();
+        }
+        assert_eq!(db.downloads_found_publicly().unwrap(), ["t2"], "once, and not one that is gone");
 
         let offer = |n: i64| StoredFileOffer {
             file_hash: format!("{n:032x}"),

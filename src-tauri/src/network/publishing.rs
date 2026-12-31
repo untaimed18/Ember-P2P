@@ -522,6 +522,29 @@ pub(super) fn collect_known_friends_only_hashes(known_files: &KnownFileList) -> 
     out
 }
 
+/// How long a record of ours names us as a source after it was placed: 5 h on
+/// KAD, 6 h on Ember, and as long again for those who kept what they found.
+const PUBLISHED_LATELY_SECS: i64 = 12 * 3600;
+
+/// What we published to everyone in the hours before this start. Whoever asks
+/// for it had it from us, and is not guessing at hashes, though we may offer
+/// it no more: its type was put on the list of those never shared, or its
+/// folder counts as hidden now. Not what the user has unshared or restricted.
+pub(super) fn published_lately(known_files: &KnownFileList) -> Vec<[u8; 16]> {
+    let since = chrono::Utc::now().timestamp() - PUBLISHED_LATELY_SECS;
+    let restricted = collect_known_friends_only_hashes(known_files);
+    known_files
+        .iter_records()
+        .filter(|record| {
+            i64::from(record.last_publish_src.max(record.last_ember_source_publish)) > since
+                && record.is_shared
+                && !restricted.contains(&record.file_hash)
+                && !known_files.is_denied(&record.file_hash)
+        })
+        .map(|record| record.file_hash)
+        .collect()
+}
+
 /// Take `hashes` off the open network now rather than at the next reconcile:
 /// KAD, with the stores walking for them, and Ember. eD2K has no message to
 /// take an offer back; the offers still queued are checked again as they go
@@ -1089,6 +1112,34 @@ mod known_friends_only_snapshot_tests {
             !kad_note_may_publish(&hash, &index, &known, [], true),
             "one we had, which the catalog has since forgotten"
         );
+    }
+
+    /// A peer still asking for what an earlier run published is no prober. What
+    /// was unshared or restricted since says nothing of itself.
+    #[test]
+    fn what_was_published_before_this_start_is_recalled() {
+        let now = u32::try_from(chrono::Utc::now().timestamp()).unwrap();
+        let mut known = KnownFileList::new();
+        known.mark_authoritative_for_tests();
+        let mut add = |hash: u8, friends_only: bool, shared: bool, kad: u32, ember: u32| {
+            known.add_or_update(KnownFileRecord {
+                is_shared: shared,
+                last_publish_src: kad,
+                last_ember_source_publish: ember,
+                ..rec([hash; 16], friends_only, &format!("/{hash}"))
+            });
+        };
+        add(1, false, true, now - 3600, 0);
+        add(2, false, true, 0, now - 3600);
+        add(3, false, true, now - 86_400, 0);
+        add(4, true, true, now - 3600, 0);
+        add(5, false, false, now - 3600, 0);
+        add(6, false, true, now - 3600, 0);
+        add(7, false, true, 0, 0);
+        known.set_denied_for_tests(crate::storage::share_intent::DeniedHashes::of(&[[6; 16]]));
+        let mut recalled = published_lately(&known);
+        recalled.sort();
+        assert_eq!(recalled, [[1; 16], [2; 16]]);
     }
 
     /// Off every open network, whatever the row and the catalog say of it, and

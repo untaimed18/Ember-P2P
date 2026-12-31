@@ -1466,16 +1466,17 @@ async fn handle_command_inner(
             state
                 .callback_row_pending_since
                 .retain(|(tid, _, _), _| tid != &transfer_id);
-            // The last two per-transfer maps without a teardown. The friend
-            // hint additionally outlives the friendship, so a stale one could
-            // park a stranger's source as the friend's; the status clock's map
-            // is inert once the row is gone but grew for the process lifetime.
-            // Only once the row is gone: a stopped row keeps it, or a status
+            // The last per-transfer maps without a teardown, inert once the
+            // row is gone but growing for the process lifetime. Only once it
+            // is gone: a stopped row keeps the status clock, or a status
             // write still queued from before the Stop ("searching") lands
             // after "stopped" unchallenged and the download restarts itself
-            // on the next launch.
-            state.transfer_friend_hint.remove(&transfer_id);
+            // on the next launch. It keeps the friend it is from too, or
+            // Resume waited for a friend nothing would ask any more; ending
+            // the friendship drops that by itself.
             if deleting {
+                state.transfer_friend_hint.remove(&transfer_id);
+                super::friend_transfer::forget_found_publicly(&transfer_id);
                 transfer_status_write_clock().forget(&transfer_id);
                 super::event_loop::forget_download_retry_state(&transfer_id);
                 super::ed2k::multi_source::clear_inconclusive_final_verifies(&transfer_id);

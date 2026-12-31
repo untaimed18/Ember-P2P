@@ -143,13 +143,22 @@ pub fn all_folders() -> Vec<String> {
 /// Whether `path` is a folder in a room's library or lies inside one, which a
 /// walk of shared folders must not enter. Spelling-blind, as the shared list
 /// is matched.
+///
+/// One out of its library while `emberd`'s config does not open it counts too:
+/// what was kept for a room is not for everyone because the room is without it.
 pub fn holds(path: &Path) -> bool {
     let path = path.to_string_lossy();
-    libraries()
-        .read()
-        .values()
-        .flat_map(|library| library.folders.iter())
-        .any(|folder| crate::security::path_within_dir(&path, folder))
+    let inside = |folder: &String| crate::security::path_within_dir(&path, folder);
+    libraries().read().values().flat_map(|library| library.folders.iter()).any(inside) || ASIDE.read().iter().any(inside)
+}
+
+/// The folders out of their libraries for now
+/// (`Database::set_room_library_folder_aside`).
+static ASIDE: RwLock<Vec<String>> = RwLock::new(Vec::new());
+
+/// Before the first walk of the shared folders, as [`load`].
+pub fn set_aside(folders: Vec<String>) {
+    *ASIDE.write() = folders;
 }
 
 /// Whether the download folder `folder` would be, hold or sit inside a folder
@@ -551,8 +560,11 @@ impl Catalog {
                 let Ok(metadata) = entry.metadata() else {
                     continue;
                 };
+                // Hidden ones as well, which sharing leaves out too.
                 if crate::sharing::indexer::walk_skips_metadata(&metadata)
+                    || crate::sharing::indexer::is_hidden(&metadata)
                     || crate::sharing::indexer::is_online_only(&metadata)
+                    || crate::sharing::cloud::holds(&metadata)
                 {
                     continue;
                 }

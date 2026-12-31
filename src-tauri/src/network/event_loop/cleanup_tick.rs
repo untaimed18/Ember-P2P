@@ -128,14 +128,20 @@ pub(in crate::network) async fn on_cleanup_tick(
     // (the ceiling cleanup on source_retry_timer only fires at max
     // attempts), and a client that downloads from friends all day
     // would grow one entry per `(friend, file)` forever.
+    //
+    // Not before the unfinished downloads are back in the list: the bindings
+    // are read at startup, this tick is due at once, and every one of them
+    // went before its download had come.
     {
         let mgr = transfer_manager.read().await;
-        state
-            .transfer_friend_hint
-            .retain(|tid, _| mgr.get_transfer(tid).is_some());
-        state
-            .friend_xfer_attempts
-            .retain(|_, attempt| mgr.get_transfer(&attempt.transfer_id).is_some());
+        if mgr.restored {
+            state
+                .transfer_friend_hint
+                .retain(|tid, _| mgr.get_transfer(tid).is_some());
+            state
+                .friend_xfer_attempts
+                .retain(|_, attempt| mgr.get_transfer(&attempt.transfer_id).is_some());
+        }
     }
 
     // Forget neighbour-lookup throttle stamps once they can no

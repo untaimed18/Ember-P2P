@@ -707,10 +707,11 @@ fn folder_emptied<'a>(folder: &Path, mut recorded: impl Iterator<Item = &'a str>
 }
 
 /// The channel libraries `rows`, less every folder outside what the config
-/// opens to the web interface, which are taken out of the database too: the
+/// opens to the web interface, which are set aside in the database too: the
 /// commands read it again. A folder is checked when the page adds it, but one
 /// can also come with a restored backup's database, or be left from before the
-/// config closed it, and nothing else stands between it and the channel.
+/// config closed it, and nothing else stands between it and the channel. One
+/// the config opens again is back at the next start.
 pub(crate) fn confine_room_libraries(
     db: &crate::storage::database::Database,
     rows: Vec<(String, crate::sharing::room_library::RoomLibrary)>,
@@ -718,16 +719,11 @@ pub(crate) fn confine_room_libraries(
     rows.into_iter()
         .map(|(room, mut library)| {
             library.folders.retain(|folder| {
-                let path = Path::new(folder);
-                if !crate::commands::share_browser::outside_browse_roots(path)
-                    && !crate::sharing::room_library::is_system_folder(
-                        &path.canonicalize().unwrap_or_else(|_| path.to_path_buf()),
-                    )
-                {
+                if room_folder_opened(folder) {
                     return true;
                 }
-                warn!("Took {folder} out of a channel library: emberd's config does not open it (browse_under)");
-                if let Err(e) = db.remove_room_library_folder(&room, folder) {
+                warn!("{folder} is out of a channel library while emberd's config does not open it (browse_under)");
+                if let Err(e) = db.set_room_library_folder_aside(&room, folder) {
                     error!("Could not take {folder} out of the channel library for good: {e}");
                 }
                 false
@@ -735,6 +731,21 @@ pub(crate) fn confine_room_libraries(
             (room, library)
         })
         .collect()
+}
+
+/// Whether the config names `folder` itself among those shared with everyone,
+/// which goes over its having been in a channel library.
+pub(crate) fn names_share(folder: &str) -> bool {
+    OPERATOR.get().is_some_and(|folders| {
+        folders.shared.iter().any(|named| crate::storage::part_folders::same_folder(folder, &folder_key(named)))
+    })
+}
+
+/// Whether the config opens `folder` for a channel library.
+pub(crate) fn room_folder_opened(folder: &str) -> bool {
+    let path = Path::new(folder);
+    !crate::commands::share_browser::outside_browse_roots(path)
+        && !crate::sharing::room_library::is_system_folder(&path.canonicalize().unwrap_or_else(|_| path.to_path_buf()))
 }
 
 /// Put the operator's folders in the settings before the approved roots are
@@ -805,6 +816,23 @@ pub(crate) fn apply_operator_folders(
         // emberd never downloads to, and finished downloads were not shared.
         // One the user took off the list is not put back.
         let completed = Path::new(&key).join("Downloads");
+        // What finished in a folder the profile was really using, shared until
+        // now, stays shared where the config opens it, and is set aside below
+        // where it does not: moved along, its files went without a word.
+        let left_behind = {
+            use crate::commands::settings::normalized_path_components as parts_of;
+            let old = Path::new(&settings.download_folder).join("Downloads");
+            settings
+                .shared_folders
+                .iter()
+                .find(|folder| {
+                    !settings.download_folder.is_empty()
+                        && parts_of(Path::new(folder.as_str())) == parts_of(&old)
+                        && parts_of(&old) != parts_of(&completed)
+                        && std::fs::read_dir(&old).is_ok_and(|mut files| files.next().is_some())
+                })
+                .cloned()
+        };
         let seeded_from = [crate::types::default_download_folder(), settings.download_folder.clone()];
         if follow_seeded_share(&mut settings.shared_folders, &seeded_from, &completed) {
             if missing {
@@ -819,6 +847,7 @@ pub(crate) fn apply_operator_folders(
                 approve.push(completed_key);
             }
         }
+        settings.shared_folders.extend(left_behind);
         settings.download_folder = key.clone();
         // Not the empty mount point of a drive that is away: the approval on
         // record is of the folder on the drive, and keeps every download from
@@ -883,16 +912,21 @@ pub(crate) fn apply_operator_folders(
     }
     // Nor is one shared from the page in a folder `browse_under` no longer
     // opens. One in an earlier download folder stays with what is left there.
+    // Those it does not open are set aside, for when it does, and named in the
+    // Library: dropped, they were gone for the desktop app on this data too.
     let earlier = settings.previous_download_folders.clone();
-    settings.shared_folders.retain(|folder| {
-        let kept = named.contains(folder)
+    let opened = |folder: &str| {
+        named.iter().any(|root| crate::security::path_within_dir(folder, root))
             || crate::commands::share_browser::operator_allows(Path::new(folder))
-            || earlier.iter().any(|root| crate::security::path_within_dir(folder, root));
-        if !kept {
-            warn!("{folder} is not shared any more: emberd's config does not open it (browse_under)");
-        }
-        kept
-    });
+            || earlier.iter().any(|root| crate::security::path_within_dir(folder, root))
+    };
+    crate::commands::settings::take_shares_back(&mut settings, opened);
+    let closed: Vec<String> = settings.shared_folders.iter().filter(|folder| !opened(folder)).cloned().collect();
+    settings.shared_folders.retain(|folder| !closed.contains(folder));
+    for folder in closed {
+        warn!("{folder} is not shared: emberd's config does not open it (shared or browse_under in [folders])");
+        crate::commands::settings::set_share_aside(&mut settings, folder);
+    }
     // Shared in full, whatever an unshare from the page, or a desktop that
     // shared it in part, left on record. A folder in it that was taken out on
     // its own stays out.
@@ -935,6 +969,7 @@ pub(crate) fn apply_operator_folders(
     }
     if settings.download_folder != config.settings.download_folder
         || settings.shared_folders != config.settings.shared_folders
+        || settings.unopened_shares != config.settings.unopened_shares
         || own_folders_dropped
         || settings.ember_releases_folder != config.settings.ember_releases_folder
         || settings.pending_folder_allowlists != config.settings.pending_folder_allowlists
