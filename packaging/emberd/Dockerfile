@@ -27,6 +27,8 @@ ARG EMBERD_FROM=source
 FROM node:24-bookworm AS web
 WORKDIR /src
 COPY package.json package-lock.json ./
+# npm runs it once the packages are in.
+COPY scripts/copy-flags.mjs scripts/
 RUN npm ci
 COPY . .
 RUN npm run build:web
