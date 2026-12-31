@@ -166,6 +166,11 @@ jobs:
             librsvg2-dev \
             libdbus-1-dev
 
+      # The image has none, as every installed system does, and Ember seals its
+      # keys with it where there is no keyring.
+      - name: Give the container a machine id
+        run: test -s /etc/machine-id || tr -d '-' < /proc/sys/kernel/random/uuid > /etc/machine-id
+
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -216,6 +221,10 @@ jobs:
             clang \
             pkg-config \
             file
+
+      # As in `check-linux`.
+      - name: Give the container a machine id
+        run: test -s /etc/machine-id || tr -d '-' < /proc/sys/kernel/random/uuid > /etc/machine-id
 
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1

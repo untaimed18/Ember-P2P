@@ -79,6 +79,9 @@ pub struct Config {
     /// The file this came from, if any.
     pub path: Option<PathBuf>,
     pub data_dir: Option<PathBuf>,
+    /// The unit's data folder, when it holds data of Ember's as well and
+    /// nothing says which of the two the service uses.
+    pub other_data: Option<PathBuf>,
     pub key_file: Option<PathBuf>,
     /// What ships with `emberd`: the GeoIP database.
     pub resource_dir: PathBuf,
@@ -129,10 +132,12 @@ pub fn load(explicit: Option<&Path>) -> Result<Config, String> {
     .then(|| UNIT_DATA_DIR.into());
     #[cfg(not(unix))]
     let of_unit: Option<std::ffi::OsString> = None;
-    resolve(file, path, &|name| {
-        std::env::var_os(name).or_else(|| of_unit.clone().filter(|_| name == "EMBERD_UNIT_DATA_DIR"))
-    })
+    resolve(file, path, &|name| if name == FOUND_UNIT_DATA_DIR { of_unit.clone() } else { std::env::var_os(name) })
 }
+
+/// What [`resolve`] asks for the unit's data folder by when no variable names
+/// it: it is there on disk, which does not say that the service uses it.
+const FOUND_UNIT_DATA_DIR: &str = "the unit's data folder, as found";
 
 #[cfg(unix)]
 fn system_config() -> Option<PathBuf> {
@@ -187,8 +192,15 @@ fn resolve(
     let web_root = var_path("EMBERD_WEB_ROOT")
         .or(file.web.root)
         .unwrap_or_else(|| resource_dir.join("web"));
-    let data_dir = var_path("EMBER_DATA_DIR")
-        .or_else(|| settle_data_dir(file.data_dir, var_path("EMBERD_UNIT_DATA_DIR")));
+    // Only what the unit's own variable names is where the service has kept its
+    // data for certain. A service whose unit never set one, or a drop-in that
+    // emptied `EMBER_DATA_DIR`, had the file's folder in use before 1.9.5 too.
+    let unit = var_path("EMBERD_UNIT_DATA_DIR");
+    let for_certain = unit.is_some() && env("EMBER_DATA_DIR").is_none();
+    let (data_dir, other_data) = match var_path("EMBER_DATA_DIR") {
+        Some(dir) => (Some(dir), None),
+        None => settle_data_dir(file.data_dir, unit.or_else(|| var_path(FOUND_UNIT_DATA_DIR)), for_certain),
+    };
     let folders = Folders {
         download: var_path("EMBERD_DOWNLOAD_DIR").or(file.folders.download),
         shared: var_paths("EMBERD_SHARED_DIRS").unwrap_or(file.folders.shared),
@@ -201,6 +213,7 @@ fn resolve(
     let config = Config {
         path,
         data_dir,
+        other_data,
         key_file: var_path("EMBERD_KEY_FILE").or(file.key_file),
         resource_dir,
         web_root,
@@ -222,23 +235,57 @@ fn resolve(
 /// in the file did nothing and nothing said so. Taken up now, it would start
 /// Ember there as someone new, with the identity left behind in the unit's
 /// folder: that one stays in use until its data has been moved.
-fn settle_data_dir(chosen: Option<PathBuf>, unit: Option<PathBuf>) -> Option<PathBuf> {
+///
+/// Nor is a copy of the data taken up that was made there before, while the
+/// unit's folder went on being used: Ember would go back to the day of the copy,
+/// and delete the part files of every download begun since. While the unit's
+/// folder holds an identity it is the one in use, whatever is in the other and
+/// whichever looks newer, so no start ever goes back from one to the other.
+///
+/// `for_certain` says the service is known to use the unit's folder. When it is
+/// not, the one `chosen` is used once it holds an identity, and the unit's comes
+/// back beside it if it holds one too.
+fn settle_data_dir(
+    chosen: Option<PathBuf>,
+    unit: Option<PathBuf>,
+    for_certain: bool,
+) -> (Option<PathBuf>, Option<PathBuf>) {
     let (Some(chosen), Some(unit)) = (&chosen, &unit) else {
-        return chosen.or(unit);
+        return (chosen.or(unit), None);
     };
     // Not by the password: `emberd passwd` writes one wherever the file says.
     let used = |dir: &Path| crate::storage::identity::NodeIdentity::exists(dir);
-    if chosen != unit && !used(chosen) && used(unit) {
-        // Before the log is open; systemd keeps this in the journal.
-        eprintln!(
-            "emberd: the config's data_dir, {}, is not used yet, because Ember's data is still in {}. To move it, stop \
-             emberd, move everything in that folder to the new one, and start emberd again",
-            chosen.display(),
-            unit.display()
-        );
-        return Some(unit.clone());
+    if chosen == unit || !used(unit) || same_folder(chosen, unit) {
+        return (Some(chosen.clone()), None);
     }
-    Some(chosen.clone())
+    if used(chosen) && !for_certain {
+        return (Some(chosen.clone()), Some(unit.clone()));
+    }
+    // Before the log is open; systemd keeps this in the journal.
+    let (new, old) = (chosen.display(), unit.display());
+    if used(chosen) {
+        eprintln!(
+            "emberd: the config's data_dir, {new}, is not used: it holds data of Ember's, but so does {old}, which emberd \
+             has been using. Stop emberd, then either move what is in {new} somewhere else and everything in {old} to \
+             {new}, or, to go on with what is in {new}, move everything in {old} somewhere else. Then start emberd again"
+        );
+    } else {
+        eprintln!(
+            "emberd: the config's data_dir, {new}, is not used yet, because Ember's data is still in {old}. To move it, \
+             stop emberd, move everything in {old} to {new}, and start emberd again"
+        );
+    }
+    (Some(unit.clone()), None)
+}
+
+/// Whether two paths lead to one folder, by a link or a mount of the same
+/// folder in two places.
+fn same_folder(a: &Path, b: &Path) -> bool {
+    let identity = |path: &Path| {
+        let found = crate::security::filesystem::object_identity(&path.canonicalize().ok()?).ok()?;
+        Some((found.volume_serial, found.file_id))
+    };
+    identity(a).is_some_and(|a| identity(b) == Some(a))
 }
 
 /// An environment variable that is on or off. Anything else stops emberd, as
@@ -427,16 +474,44 @@ mod tests {
         let (unit, other) = (base.join("unit"), base.join("other"));
         std::fs::create_dir_all(&unit).unwrap();
         std::fs::create_dir_all(&other).unwrap();
-        let settle = |chosen: Option<&PathBuf>| settle_data_dir(chosen.cloned(), Some(unit.clone()));
+        let settle = |chosen: Option<&PathBuf>| {
+            let (dir, other) = settle_data_dir(chosen.cloned(), Some(unit.clone()), true);
+            assert_eq!(other, None);
+            dir
+        };
         assert_eq!(settle(None), Some(unit.clone()), "a file with no data_dir");
         assert_eq!(settle(Some(&other)), Some(other.clone()), "a first start");
         std::fs::write(unit.join("identity.json"), "{}").unwrap();
         std::fs::write(other.join(super::super::auth::AUTH_FILE), "{}").unwrap();
         assert_eq!(settle(Some(&other)), Some(unit.clone()), "a password alone is not Ember's data");
+        // Copied there once, and the unit's folder used ever since.
         std::fs::write(other.join("identity.json"), "{}").unwrap();
+        assert_eq!(settle(Some(&other)), Some(unit.clone()), "a copy is not taken up");
+        // Unless the service was set up to use it before 1.9.5: by a drop-in
+        // that emptied the old variable, or a unit that names no folder.
+        let text = format!("data_dir = {:?}", other.to_str().unwrap());
+        let unit_text = unit.to_str().unwrap();
+        let both = |env: &[(&str, &str)]| {
+            let config = resolve(file(&text), None, &with_env(env)).unwrap();
+            (config.data_dir.unwrap(), config.other_data)
+        };
+        assert_eq!(both(&[("EMBERD_UNIT_DATA_DIR", unit_text)]), (unit.clone(), None));
+        let emptied = [("EMBERD_UNIT_DATA_DIR", unit_text), ("EMBER_DATA_DIR", "")];
+        assert_eq!(both(&emptied), (other.clone(), Some(unit.clone())));
+        assert_eq!(both(&[(FOUND_UNIT_DATA_DIR, unit_text)]), (other.clone(), Some(unit.clone())));
+        std::fs::remove_file(unit.join("identity.json")).unwrap();
         assert_eq!(settle(Some(&other)), Some(other.clone()), "moved");
-        assert_eq!(settle_data_dir(Some(other.clone()), None), Some(other));
-        assert_eq!(settle_data_dir(None, None), None);
+        // Moved already, with a link left where the unit looks: one folder.
+        #[cfg(unix)]
+        {
+            let link = base.join("link");
+            std::os::unix::fs::symlink(&other, &link).unwrap();
+            assert_eq!(settle_data_dir(Some(other.clone()), Some(link), true), (Some(other.clone()), None));
+        }
+        assert!(same_folder(&other, &base.join("unit").join("..").join("other")));
+        assert!(!same_folder(&other, &unit) && !same_folder(&other, &base.join("missing")));
+        assert_eq!(settle_data_dir(Some(other.clone()), None, false), (Some(other), None));
+        assert_eq!(settle_data_dir(None, None, false), (None, None));
         // The environment wins as it stands, for a profile of its own.
         let fresh = base.join("fresh");
         let env = [("EMBER_DATA_DIR", fresh.to_str().unwrap()), ("EMBERD_UNIT_DATA_DIR", unit.to_str().unwrap())];

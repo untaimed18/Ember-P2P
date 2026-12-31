@@ -5631,7 +5631,10 @@ mod tests {
             settings.shared_folders = without_repeated_folders(std::mem::take(&mut settings.shared_folders));
             Ok(super::sync_release_share_folder(settings).await?.map(|change| (change.from, change.to)))
         }
-        let base = std::env::temp_dir().join(format!(
+        // As folders are stored: the temp directory can be spelled with short
+        // names, as on GitHub's machines, which match nothing resolved.
+        let temp = std::env::temp_dir().canonicalize().unwrap();
+        let base = PathBuf::from(crate::commands::share_browser::display_fs_path(&temp)).join(format!(
             "ember-release-folder-{}-{}",
             std::process::id(),
             rand::random::<u64>()

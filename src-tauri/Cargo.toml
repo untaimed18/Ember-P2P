@@ -156,8 +156,10 @@ tauri-plugin-process = { version = "2", optional = true }
 # in the frontend and the OS call is made here.
 tauri-plugin-notification = { version = "2", optional = true }
 # Launch at sign-in, driven by the `launch_at_login` setting. Used directly
-# rather than through `tauri-plugin-autostart`; see `login_launch.rs`.
-auto-launch = { version = "0.6", optional = true }
+# rather than through `tauri-plugin-autostart`; see `login_launch.rs`. This
+# version exactly: 0.6.1 began to quote the program's path on Linux itself, and
+# one that quotes differently again would write an entry that starts nothing.
+auto-launch = { version = "=0.6.1", optional = true }
 # Clipboard access for the copy/paste affordances (eD2K links, Ember IDs,
 # channel invites). The webview's own `navigator.clipboard` is not a
 # substitute — WebKitGTK, the Linux webview, refuses programmatic reads

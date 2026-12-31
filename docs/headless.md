@@ -234,10 +234,20 @@ config names none. Up to 1.9.4 it set `EMBER_DATA_DIR`, which wins over the
 file, so another `data_dir` there did nothing. While the unit's folder holds
 Ember's identity and the config's does not, the unit's stays in use, and the
 journal says so: taking up an empty folder would start Ember as someone new.
+It stays in use with an identity in both, too, so a copy made before 1.9.5 and
+never used does not take Ember back to that day: move the data, do not copy it.
 
 To move the data folder: check that the installed unit is the one from 1.9.5 or
-later (`systemctl cat emberd` names `EMBERD_UNIT_DATA_DIR`), stop `emberd`, move
-everything in the old folder to the new one, change `data_dir`, and start it.
+later (`systemctl cat emberd` names `EMBERD_UNIT_DATA_DIR`), then
+
+```sh
+sudo systemctl stop emberd
+sudo install -d -o emberd -g emberd -m 700 /srv/ember
+sudo find /var/lib/emberd/data -mindepth 1 -maxdepth 1 -exec mv -t /srv/ember {} +
+```
+
+set `data_dir = "/srv/ember"`, and `key_file` too if it names a file in the old
+folder, and start `emberd`.
 If the new folder is on a drive of its own, have systemd wait for it, or Ember
 starts as someone new whenever the drive is late: `sudo systemctl edit emberd`,
 then `[Unit]` and `RequiresMountsFor=/srv/ember`.

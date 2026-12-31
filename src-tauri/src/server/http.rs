@@ -1864,6 +1864,7 @@ mod tests {
             let config = super::super::config::Config {
                 path: None,
                 data_dir: None,
+                other_data: None,
                 key_file: None,
                 resource_dir: dir.clone(),
                 web_root: dir.clone(),

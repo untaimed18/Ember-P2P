@@ -1678,6 +1678,1008 @@ pub(super) fn server_name_from_tags(
     None
 }
 
+// CT_SERVER_FLAGS capability bits (from eMule Opcodes.h)
+const SRVCAP_ZLIB: u32 = 0x0001;
+const SRVCAP_NEWTAGS: u32 = 0x0008;
+const SRVCAP_UNICODE: u32 = 0x0010;
+const SRVCAP_LARGEFILES: u32 = 0x0100;
+const SRVCAP_SUPPORTCRYPT: u32 = 0x0200;
+const SRVCAP_REQUESTCRYPT: u32 = 0x0400;
+
+const CT_NAME: u8 = 0x01;
+const CT_VERSION: u8 = 0x11;
+const CT_SERVER_FLAGS: u8 = 0x20;
+const CT_EMULE_VERSION: u8 = 0xFB;
+
+fn build_login_request(user_hash: &[u8; 16], tcp_port: u16, nickname: &str, flags: u32) -> Vec<u8> {
+    let mut buf = Vec::with_capacity(128);
+
+    // eMule: WriteHash16 + WriteUInt32(clientID) + WriteUInt16(port)
+    buf.extend_from_slice(user_hash);
+    buf.extend_from_slice(&0u32.to_le_bytes()); // client ID 0 = request new
+    buf.extend_from_slice(&tcp_port.to_le_bytes());
+
+    // eMule sends exactly 4 tags
+    let tag_count: u32 = 4;
+    buf.extend_from_slice(&tag_count.to_le_bytes());
+
+    // Tag 1: CT_NAME (0x01) - nickname string
+    write_string_tag(&mut buf, CT_NAME, nickname);
+
+    // Tag 2: CT_VERSION (0x11) - EDONKEYVERSION = 0x3C
+    write_uint32_tag(&mut buf, CT_VERSION, 0x3C);
+
+    // Tag 3: CT_SERVER_FLAGS (0x20) - capability flags
+    write_uint32_tag(&mut buf, CT_SERVER_FLAGS, flags);
+
+    // Tag 4: CT_EMULE_VERSION (0xFB) - (compat << 24) | (major << 17) | (minor << 10) | (update << 7)
+    // Claim 0.50a (last official eMule release) — must match build_hello_inner.
+    // The update field is the letter's offset from 'a' (`Emule.cpp:316`), so
+    // 'a' is 0.
+    let emule_version: u32 = 50u32 << 10;
+    write_uint32_tag(&mut buf, CT_EMULE_VERSION, emule_version);
+
+    buf
+}
+
+fn write_string_tag(buf: &mut Vec<u8>, name_id: u8, value: &str) {
+    buf.push(0x02); // TAGTYPE_STRING
+    buf.extend_from_slice(&1u16.to_le_bytes()); // name length = 1
+    buf.push(name_id);
+    // Truncate at a UTF-8 char boundary rather than an arbitrary byte
+    // offset, so an overlong value never splits a multi-byte codepoint
+    // (the receiving peer decodes this as UTF-8 and would otherwise show
+    // a mangled/replacement-character tail).
+    let max_len = u16::MAX as usize;
+    let clamped = if value.len() <= max_len {
+        value
+    } else {
+        let mut end = max_len;
+        while end > 0 && !value.is_char_boundary(end) {
+            end -= 1;
+        }
+        &value[..end]
+    };
+    let clamped = clamped.as_bytes();
+    buf.extend_from_slice(&(clamped.len() as u16).to_le_bytes());
+    buf.extend_from_slice(clamped);
+}
+
+fn write_uint32_tag(buf: &mut Vec<u8>, name_id: u8, value: u32) {
+    buf.push(0x03); // TAGTYPE_UINT32
+    buf.extend_from_slice(&1u16.to_le_bytes()); // name length = 1
+    buf.push(name_id);
+    buf.extend_from_slice(&value.to_le_bytes());
+}
+
+// ---------------------------------------------------------------------------
+// Boolean search tree reference encoder (L12), test builds only
+// ---------------------------------------------------------------------------
+
+// The two ED2K search comparison operators `write_search_node` emits
+// (SearchFile.h).
+#[cfg(test)]
+const ED2K_SEARCH_OP_GREATER_EQUAL: u8 = 0x03;
+#[cfg(test)]
+const ED2K_SEARCH_OP_LESS_EQUAL: u8 = 0x04;
+
+// Wire-format node type bytes for the search tree, read by
+// `write_search_node`. An operator node is `SEARCH_NODE_OPERATOR` followed by
+// one of the `SEARCH_BOOL_*` bytes.
+#[cfg(test)]
+const SEARCH_NODE_OPERATOR: u8 = 0x00;
+#[cfg(test)]
+const SEARCH_BOOL_AND: u8 = 0x00;
+#[cfg(test)]
+const SEARCH_BOOL_OR: u8 = 0x01;
+#[cfg(test)]
+const SEARCH_BOOL_NOT: u8 = 0x02;
+#[cfg(test)]
+const SEARCH_LEAF_STRING: u8 = 0x01;
+#[cfg(test)]
+const SEARCH_LEAF_META_STRING: u8 = 0x02;
+#[cfg(test)]
+const SEARCH_LEAF_META_UINT32: u8 = 0x03;
+
+// Single-byte tag-name IDs used inside search meta constraints. Read only by
+// `write_search_node`, same as the node bytes above.
+#[cfg(test)]
+const FT_FILESIZE_TAG: u8 = 0x02;
+#[cfg(test)]
+const FT_FILETYPE_TAG: u8 = 0x03;
+#[cfg(test)]
+const FT_FILEFORMAT_TAG: u8 = 0x04;
+#[cfg(test)]
+const FT_SOURCES_TAG: u8 = 0x15;
+
+/// A boolean search expression tree matching eMule's OP_SEARCHREQUEST wire format.
+///
+/// Operators carry two children (prefix notation on the wire: operator byte,
+/// then left subtree, then right subtree).  Leaf nodes encode either a plain
+/// search string or a typed meta-constraint (size, type, extension, sources).
+///
+/// Test builds only: live searches serialize through
+/// [`crate::network::kad::messages::build_search_expression_with_node`], which
+/// also covers Kad and 64-bit size leaves, and go out via
+/// [`ServerLink::send_search_expr_bytes`]. This tree and its helpers let the
+/// `search_tree_*` tests pin the eD2K search wire format byte for byte,
+/// independently of that shared builder — which is what would catch the shared
+/// builder drifting away from what eD2K servers accept.
+#[cfg(test)]
+#[derive(Debug, Clone)]
+pub enum SearchExpression {
+    String(String),
+    And(Box<SearchExpression>, Box<SearchExpression>),
+    Or(Box<SearchExpression>, Box<SearchExpression>),
+    Not(Box<SearchExpression>, Box<SearchExpression>),
+    MinSize(u64),
+    MaxSize(u64),
+    FileType(String),
+    FileExtension(String),
+    MinAvailability(u32),
+}
+
+/// Serialize a [`SearchExpression`] tree into the eMule search-request wire
+/// format suitable for use as the payload of an `OP_SEARCHREQUEST` packet.
+///
+/// Called by the `search_tree_*` tests only — see [`SearchExpression`].
+#[cfg(test)]
+pub fn build_search_tree(expr: &SearchExpression) -> Vec<u8> {
+    let mut buf = Vec::new();
+    write_search_node(&mut buf, expr);
+    buf
+}
+
+// Reached only through `build_search_tree`, and recursively from itself.
+#[cfg(test)]
+fn write_search_node(buf: &mut Vec<u8>, expr: &SearchExpression) {
+    match expr {
+        SearchExpression::String(s) => {
+            buf.push(SEARCH_LEAF_STRING);
+            let bytes = s.as_bytes();
+            let max_len = bytes.len().min(u16::MAX as usize);
+            let clamped_len = truncate_utf8_safe(bytes, max_len);
+            buf.extend_from_slice(&(clamped_len as u16).to_le_bytes());
+            buf.extend_from_slice(&bytes[..clamped_len]);
+        }
+        SearchExpression::And(left, right) => {
+            buf.extend([SEARCH_NODE_OPERATOR, SEARCH_BOOL_AND]);
+            write_search_node(buf, left);
+            write_search_node(buf, right);
+        }
+        SearchExpression::Or(left, right) => {
+            buf.extend([SEARCH_NODE_OPERATOR, SEARCH_BOOL_OR]);
+            write_search_node(buf, left);
+            write_search_node(buf, right);
+        }
+        SearchExpression::Not(left, right) => {
+            buf.extend([SEARCH_NODE_OPERATOR, SEARCH_BOOL_NOT]);
+            write_search_node(buf, left);
+            write_search_node(buf, right);
+        }
+        SearchExpression::MinSize(size) => {
+            let clamped = (*size).min(u32::MAX as u64) as u32;
+            write_search_meta_uint32(buf, clamped, ED2K_SEARCH_OP_GREATER_EQUAL, FT_FILESIZE_TAG);
+        }
+        SearchExpression::MaxSize(size) => {
+            let clamped = (*size).min(u32::MAX as u64) as u32;
+            write_search_meta_uint32(buf, clamped, ED2K_SEARCH_OP_LESS_EQUAL, FT_FILESIZE_TAG);
+        }
+        SearchExpression::FileType(t) => {
+            write_search_meta_string(buf, t, FT_FILETYPE_TAG);
+        }
+        SearchExpression::FileExtension(ext) => {
+            write_search_meta_string(buf, ext, FT_FILEFORMAT_TAG);
+        }
+        SearchExpression::MinAvailability(avail) => {
+            write_search_meta_uint32(buf, *avail, ED2K_SEARCH_OP_GREATER_EQUAL, FT_SOURCES_TAG);
+        }
+    }
+}
+
+/// Find the largest byte index <= max_len that doesn't split a multi-byte UTF-8 codepoint.
+///
+/// Only `write_search_node` calls it.
+#[cfg(test)]
+fn truncate_utf8_safe(bytes: &[u8], max_len: usize) -> usize {
+    let mut len = max_len.min(bytes.len());
+    while len > 0 && (bytes[len - 1] & 0xC0) == 0x80 {
+        len -= 1;
+    }
+    if len > 0 && bytes[len - 1] >= 0xC0 {
+        let start = len - 1;
+        let expected = if bytes[start] < 0xE0 {
+            2
+        } else if bytes[start] < 0xF0 {
+            3
+        } else {
+            4
+        };
+        if start + expected > max_len {
+            len = start;
+        }
+    }
+    len
+}
+
+/// Wire format: `0x03 | value(u32 LE) | comparison_op(u8) | tag_name_len(u16 LE) | tag_name`
+///
+/// Only `write_search_node` calls it.
+#[cfg(test)]
+fn write_search_meta_uint32(buf: &mut Vec<u8>, value: u32, op: u8, tag_name_id: u8) {
+    buf.push(SEARCH_LEAF_META_UINT32);
+    buf.extend_from_slice(&value.to_le_bytes());
+    buf.push(op);
+    buf.extend_from_slice(&1u16.to_le_bytes());
+    buf.push(tag_name_id);
+}
+
+/// Wire format: `0x02 | value_len(u16 LE) | value | tag_name_len(u16 LE) | tag_name`
+///
+/// Only `write_search_node` calls it.
+#[cfg(test)]
+fn write_search_meta_string(buf: &mut Vec<u8>, value: &str, tag_name_id: u8) {
+    buf.push(SEARCH_LEAF_META_STRING);
+    let bytes = value.as_bytes();
+    buf.extend_from_slice(&(bytes.len() as u16).to_le_bytes());
+    buf.extend_from_slice(bytes);
+    buf.extend_from_slice(&1u16.to_le_bytes());
+    buf.push(tag_name_id);
+}
+
+/// Read one eMule-style tag (supports both old and "new tags" compressed format).
+/// Returns (name_id, tag_type, was read successfully).
+fn read_tag_header(cursor: &mut Cursor<&[u8]>) -> Option<(u8, u8, Option<String>)> {
+    let raw_type = ReadBytesExt::read_u8(cursor).ok()?;
+
+    if raw_type & 0x80 != 0 {
+        // New tag format: high bit set → single-byte name follows, type is low 7 bits
+        let tag_type = raw_type & 0x7F;
+        let name_id = ReadBytesExt::read_u8(cursor).ok()?;
+        Some((name_id, tag_type, None))
+    } else {
+        // Old format: u16 name length + name bytes
+        let name_len = ReadBytesExt::read_u16::<LittleEndian>(cursor).ok()? as usize;
+        // Cap the name length before allocating: a hostile/buggy server can
+        // advertise name_len up to 65535 on every tag (256 tags/result), and
+        // `vec![0u8; name_len]` is allocated before the read can fail. eMule
+        // tag names are tiny; 256 matches `messages.rs` MAX_TAG_NAME_LEN.
+        const MAX_TAG_NAME_LEN: usize = 256;
+        if name_len > MAX_TAG_NAME_LEN {
+            return None;
+        }
+        if name_len == 1 {
+            let name_id = ReadBytesExt::read_u8(cursor).ok()?;
+            Some((name_id, raw_type, None))
+        } else {
+            // Preserve the string name: ED2K servers send media metadata under
+            // string tag names ("Artist"/"length"/"bitrate"/"codec"/...), which
+            // map to no single-byte id. Lowercased so the caller can match
+            // case-insensitively.
+            let mut name_buf = vec![0u8; name_len];
+            Read::read_exact(cursor, &mut name_buf).ok()?;
+            let name = String::from_utf8_lossy(&name_buf).to_ascii_lowercase();
+            Some((0u8, raw_type, Some(name)))
+        }
+    }
+}
+
+/// FT_FILESIZE (0x02) and FT_FILESIZE_HI (0x3A) as eMule reads them
+/// (`SearchFile.cpp`): at whatever integer width they came in, since eMule's
+/// tag writer puts a small value such as a high half of 1 in one byte; in
+/// either order; and a 64-bit FT_FILESIZE as the whole size, which leaves
+/// FT_FILESIZE_HI unread.
+#[derive(Default, Clone, Copy)]
+pub(super) struct FileSizeTags {
+    pub(super) size: u64,
+    whole: bool,
+}
+
+impl FileSizeTags {
+    /// Take `value` when `name_id` is one of the two size tags, and say so.
+    /// `wide` is a 64-bit integer tag.
+    pub(super) fn apply(&mut self, name_id: u8, value: u64, wide: bool) -> bool {
+        match name_id {
+            0x02 if wide => {
+                self.size = value;
+                self.whole = true;
+            }
+            0x02 if !self.whole => {
+                self.size = (self.size & 0xFFFF_FFFF_0000_0000) | (value & 0xFFFF_FFFF)
+            }
+            0x3A if !self.whole => {
+                self.size = (self.size & 0xFFFF_FFFF) | ((value & 0xFFFF_FFFF) << 32)
+            }
+            0x02 | 0x3A => {}
+            _ => return false,
+        }
+        true
+    }
+}
+
+/// Accumulator for the per-result tags we care about (filled across the tag
+/// loop, then moved into a [`ServerSearchResult`]).
+#[derive(Default)]
+struct ServerResultTags {
+    file_name: String,
+    file_size: FileSizeTags,
+    source_count: u32,
+    complete_sources: u32,
+    rating: Option<u8>,
+    comment: Option<String>,
+    media: crate::types::MediaMetadata,
+}
+
+/// Parse an eMule media-length string ("h:mm:ss" / "mm:ss" / "ss") into whole
+/// seconds (matches `ConvertED2KTag` in eMule's SearchFile.cpp).
+fn parse_media_length_str(s: &str) -> Option<u32> {
+    let parts: Vec<u32> = s
+        .split(':')
+        .map(|p| p.trim().parse::<u32>().ok())
+        .collect::<Option<Vec<u32>>>()?;
+    match parts.as_slice() {
+        // Saturating: a garbage wire string ("99999:99999:99999") would
+        // otherwise wrap in release and report a nonsense duration.
+        [h, m, sec] => Some(
+            h.saturating_mul(3600)
+                .saturating_add(m.saturating_mul(60))
+                .saturating_add(*sec),
+        ),
+        [m, sec] => Some(m.saturating_mul(60).saturating_add(*sec)),
+        [sec] => Some(*sec),
+        _ => None,
+    }
+}
+
+/// Longest file name a server search result keeps, in characters.
+///
+/// The row has one name, used for display and as the name a download starts
+/// under, and `start_download` already cuts that to 255 bytes, so nothing a
+/// download can use is lost; 8192 characters of name only ever reached the
+/// results table.
+pub(crate) const MAX_RESULT_NAME_CHARS: usize = 512;
+/// And in bytes: `mark_spam` refuses a name longer than this
+/// (`MAX_MARK_SPAM_FILENAME`), so a row past it could not be marked.
+pub(crate) const MAX_RESULT_NAME_BYTES: usize = 1024;
+
+/// `name` cut to [`MAX_RESULT_NAME_CHARS`] and [`MAX_RESULT_NAME_BYTES`],
+/// keeping a short extension so the row still has the file type and extension
+/// the filters and download read.
+pub(crate) fn cap_result_name(name: String) -> String {
+    if name.chars().count() <= MAX_RESULT_NAME_CHARS && name.len() <= MAX_RESULT_NAME_BYTES {
+        return name;
+    }
+    let ext = name
+        .rsplit_once('.')
+        .map(|(_, ext)| ext)
+        .filter(|ext| !ext.is_empty() && ext.chars().count() <= 16 && !ext.contains(' '));
+    let (chars_left, bytes_left) = match ext {
+        Some(ext) => (
+            MAX_RESULT_NAME_CHARS - ext.chars().count() - 1,
+            MAX_RESULT_NAME_BYTES - ext.len() - 1,
+        ),
+        None => (MAX_RESULT_NAME_CHARS, MAX_RESULT_NAME_BYTES),
+    };
+    let mut stem = String::new();
+    for c in name.chars().take(chars_left) {
+        if stem.len() + c.len_utf8() > bytes_left {
+            break;
+        }
+        stem.push(c);
+    }
+    match ext {
+        Some(ext) => format!("{stem}.{ext}"),
+        None => stem,
+    }
+}
+
+/// A string tag's bytes as text: UTF-8, which every Unicode server sends, with
+/// any byte that is not part of valid UTF-8 read as Windows-1252, the code page
+/// servers without Unicode support relay most Western names in. One stray
+/// byte costs only itself.
+pub(crate) fn decode_wire_text(bytes: &[u8]) -> String {
+    let mut text = String::with_capacity(bytes.len());
+    for chunk in bytes.utf8_chunks() {
+        text.push_str(chunk.valid());
+        text.extend(chunk.invalid().iter().map(|&b| cp1252_char(b)));
+    }
+    text
+}
+
+fn cp1252_char(byte: u8) -> char {
+    // 0x80..=0x9F; the five bytes Windows-1252 leaves undefined map to the C1
+    // control of the same value, as WHATWG's decoder does.
+    const HIGH: [char; 32] = [
+        '\u{20AC}', '\u{0081}', '\u{201A}', '\u{0192}', '\u{201E}', '\u{2026}', '\u{2020}',
+        '\u{2021}', '\u{02C6}', '\u{2030}', '\u{0160}', '\u{2039}', '\u{0152}', '\u{008D}',
+        '\u{017D}', '\u{008F}', '\u{0090}', '\u{2018}', '\u{2019}', '\u{201C}', '\u{201D}',
+        '\u{2022}', '\u{2013}', '\u{2014}', '\u{02DC}', '\u{2122}', '\u{0161}', '\u{203A}',
+        '\u{0153}', '\u{009D}', '\u{017E}', '\u{0178}',
+    ];
+    match byte {
+        0x80..=0x9F => HIGH[usize::from(byte - 0x80)],
+        _ => char::from(byte),
+    }
+}
+
+impl ServerResultTags {
+    /// Route a decoded string value to the right field by tag id (KAD-style
+    /// byte ids) or, for old-format tags, by lowercased name.
+    fn apply_string(&mut self, name_id: u8, name: Option<&str>, value: String) {
+        let value = crate::security::sanitize_remote_text(&value, 8192);
+        if name_id == 0x01 {
+            self.file_name = cap_result_name(value);
+            return;
+        }
+        if value.is_empty() {
+            return;
+        }
+        let is = |n: &str| name == Some(n);
+        match name_id {
+            0xF6 => self.comment = Some(value),
+            0xD0 => self.media.artist = Some(value),
+            0xD1 => self.media.album = Some(value),
+            0xD2 => self.media.title = Some(value),
+            0xD5 => self.media.codec = Some(value),
+            0xD3 => self.media.duration = parse_media_length_str(&value),
+            _ if is("comment") || is("description") => self.comment = Some(value),
+            _ if is("artist") => self.media.artist = Some(value),
+            _ if is("album") => self.media.album = Some(value),
+            _ if is("title") => self.media.title = Some(value),
+            _ if is("codec") => self.media.codec = Some(value),
+            _ if is("length") => self.media.duration = parse_media_length_str(&value),
+            _ => {}
+        }
+    }
+
+    /// Route a decoded unsigned-int value to the right field by tag id or name.
+    fn apply_uint(&mut self, name_id: u8, name: Option<&str>, value: u64) {
+        let is = |n: &str| name == Some(n);
+        // Clamp rather than `as`-truncate, exactly as the UDP parser for these
+        // same tag ids does (`server_udp.rs::apply_udp_uint_tag`), so an
+        // oversized wire value lands somewhere predictable instead of wrapping
+        // into an arbitrary one (a truncated 256 reads as 0 stars, 261 as 5).
+        // FT_FILERATING is the low byte (`1..=5`); packed DWORDs also carry a
+        // vote count in the upper bytes, so clamping the whole integer with
+        // `min(5)` used to map those to five stars.
+        match name_id {
+            0x15 => self.source_count = value.min(u32::MAX as u64) as u32,
+            0x30 => self.complete_sources = value.min(u32::MAX as u64) as u32,
+            0xD3 if value > 0 => self.media.duration = Some(value as u32),
+            0xD4 if value > 0 => self.media.bitrate = Some(value as u32),
+            0xF7 => self.rating = super::comments::unpack_file_rating(value),
+            _ if is("bitrate") && value > 0 => self.media.bitrate = Some(value as u32),
+            _ if is("length") && value > 0 => self.media.duration = Some(value as u32),
+            _ if (is("filerating") || is("rating")) => {
+                self.rating = super::comments::unpack_file_rating(value)
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Read and skip a tag value, extracting file metadata we care about.
+/// Handles all eMule tag types including TAGTYPE_STR1..STR16 (0x11..0x20).
+fn read_tag_value(
+    cursor: &mut Cursor<&[u8]>,
+    tag_type: u8,
+    name_id: u8,
+    name: Option<&str>,
+    sink: &mut ServerResultTags,
+) -> bool {
+    match tag_type {
+        // TAGTYPE_HASH (0x01)
+        0x01 => {
+            let mut buf = [0u8; 16];
+            Read::read_exact(cursor, &mut buf).is_ok()
+        }
+        // TAGTYPE_STRING (0x02)
+        0x02 => {
+            let slen = match ReadBytesExt::read_u16::<LittleEndian>(cursor) {
+                Ok(v) => v as usize,
+                Err(_) => return false,
+            };
+            let start = cursor.position() as usize;
+            let end = start.saturating_add(slen);
+            if end > cursor.get_ref().len() {
+                return false;
+            }
+            let bytes = cursor.get_ref().get(start..end).unwrap_or(&[]);
+            cursor.set_position(end as u64);
+            sink.apply_string(name_id, name, decode_wire_text(bytes));
+            true
+        }
+        // TAGTYPE_UINT32 (0x03)
+        0x03 => {
+            let v = match ReadBytesExt::read_u32::<LittleEndian>(cursor) {
+                Ok(v) => v,
+                Err(_) => return false,
+            };
+            if !sink.file_size.apply(name_id, v as u64, false) {
+                sink.apply_uint(name_id, name, v as u64);
+            }
+            true
+        }
+        // TAGTYPE_FLOAT32 (0x04)
+        0x04 => {
+            let mut buf = [0u8; 4];
+            Read::read_exact(cursor, &mut buf).is_ok()
+        }
+        // TAGTYPE_BOOL (0x05)
+        0x05 => {
+            let _ = ReadBytesExt::read_u8(cursor);
+            true
+        }
+        // TAGTYPE_BOOLARRAY (0x06): u16 bit count followed by ceil(count/8)
+        // bytes. We don't consume the bits, but we MUST advance past them —
+        // returning `false` here (as the previous `_ => false` did) aborted
+        // the whole tag loop for the result, dropping the file_size/file_name
+        // tags that follow. Matches `server_udp.rs`.
+        0x06 => {
+            if let Ok(count) = ReadBytesExt::read_u16::<LittleEndian>(cursor) {
+                let skip = (count as usize + 7) / 8;
+                let pos = cursor.position() as usize;
+                let len = cursor.get_ref().len();
+                if let Some(end) = pos.checked_add(skip) {
+                    if end <= len {
+                        cursor.set_position(end as u64);
+                        return true;
+                    }
+                }
+            }
+            false
+        }
+        // TAGTYPE_BLOB (0x07)
+        0x07 => {
+            if let Ok(blob_len) = ReadBytesExt::read_u32::<LittleEndian>(cursor) {
+                let skip = blob_len as usize;
+                let pos = cursor.position() as usize;
+                let len = cursor.get_ref().len();
+                // checked_add: avoid pos+skip wrapping on 32-bit usize, which
+                // could let a bogus length pass the `<= len` gate.
+                if let Some(end) = pos.checked_add(skip) {
+                    if end <= len {
+                        cursor.set_position(end as u64);
+                        return true;
+                    }
+                }
+            }
+            false
+        }
+        // TAGTYPE_UINT16 (0x08)
+        0x08 => {
+            if let Ok(v) = ReadBytesExt::read_u16::<LittleEndian>(cursor) {
+                if !sink.file_size.apply(name_id, v as u64, false) {
+                    sink.apply_uint(name_id, name, v as u64);
+                }
+                true
+            } else {
+                false
+            }
+        }
+        // TAGTYPE_UINT8 (0x09)
+        0x09 => {
+            if let Ok(v) = ReadBytesExt::read_u8(cursor) {
+                if !sink.file_size.apply(name_id, v as u64, false) {
+                    sink.apply_uint(name_id, name, v as u64);
+                }
+                true
+            } else {
+                false
+            }
+        }
+        // TAGTYPE_BSOB (0x0A)
+        0x0A => {
+            if let Ok(bsob_len) = ReadBytesExt::read_u8(cursor) {
+                let skip = bsob_len as usize;
+                let pos = cursor.position() as usize;
+                let len = cursor.get_ref().len();
+                if let Some(end) = pos.checked_add(skip) {
+                    if end <= len {
+                        cursor.set_position(end as u64);
+                        return true;
+                    }
+                }
+            }
+            false
+        }
+        // TAGTYPE_UINT64 (0x0B)
+        0x0B => {
+            if let Ok(v) = ReadBytesExt::read_u64::<LittleEndian>(cursor) {
+                if !sink.file_size.apply(name_id, v, true) {
+                    sink.apply_uint(name_id, name, v);
+                }
+                true
+            } else {
+                false
+            }
+        }
+        // TAGTYPE_STR1..TAGTYPE_STR16 (0x11..0x20) — string with length embedded in type
+        t if (0x11..=0x20).contains(&t) => {
+            let slen = (t - 0x11 + 1) as usize;
+            let mut sbuf = vec![0u8; slen];
+            if Read::read_exact(cursor, &mut sbuf).is_err() {
+                return false;
+            }
+            sink.apply_string(name_id, name, decode_wire_text(&sbuf));
+            true
+        }
+        _ => false,
+    }
+}
+
+/// The results in one `OP_SEARCHRESULT`, and whether the server says it has
+/// more to give.
+///
+/// The flag is the single byte eMule reads after the last record
+/// (`SearchList.cpp:264-281`): 0x01 means more, 0x00 or anything else does
+/// not. It is only meaningful if every declared record was read in step, so a
+/// truncated or desynchronised answer never asks for another page.
+///
+/// A record is kept only when all its tags were read and it names a file and
+/// a size: a record cut short by a bad tag has lost whatever followed it.
+pub(crate) fn parse_search_result(
+    payload: &[u8],
+) -> anyhow::Result<(Vec<ServerSearchResult>, bool)> {
+    parse_offered_files(payload, 1000)
+}
+
+/// Same `<count 4>(<HASH 16><ID 4><PORT 2><tags>)` record stream as
+/// [`parse_search_result`], with a caller-chosen cap on records read — eMule
+/// uses the identical layout for `OP_ASKSHAREDFILESANSWER` and
+/// `OP_ASKSHAREDFILESDIRANS`, where a peer's library can exceed a server
+/// search page.
+pub(crate) fn parse_offered_files(
+    payload: &[u8],
+    max_results: usize,
+) -> anyhow::Result<(Vec<ServerSearchResult>, bool)> {
+    let mut cursor = Cursor::new(payload);
+    let count = ReadBytesExt::read_u32::<LittleEndian>(&mut cursor)? as usize;
+    let limit = count.min(max_results);
+    let mut results = Vec::with_capacity(limit.min(4096));
+    let mut records_read = 0usize;
+    let mut last_in_sync = true;
+
+    for _ in 0..limit {
+        let mut file_hash = [0u8; 16];
+        if Read::read_exact(&mut cursor, &mut file_hash).is_err() {
+            break;
+        }
+        let client_id = match ReadBytesExt::read_u32::<LittleEndian>(&mut cursor) {
+            Ok(v) => v,
+            Err(_) => break,
+        };
+        let client_port = match ReadBytesExt::read_u16::<LittleEndian>(&mut cursor) {
+            Ok(v) => v,
+            Err(_) => break,
+        };
+
+        let tag_count = match ReadBytesExt::read_u32::<LittleEndian>(&mut cursor) {
+            Ok(v) => v,
+            Err(_) => break,
+        };
+        const MAX_DECLARED_RESULT_TAGS: u32 = 4096;
+        if tag_count > MAX_DECLARED_RESULT_TAGS {
+            debug!(
+                "Dropping search-result record with excessive tag count {tag_count} (cap {MAX_DECLARED_RESULT_TAGS})"
+            );
+            break;
+        }
+        let mut tags = ServerResultTags::default();
+
+        let tag_limit = tag_count.min(256);
+        let mut in_sync = true;
+        for _ in 0..tag_limit {
+            let (name_id, tag_type, name) = match read_tag_header(&mut cursor) {
+                Some(v) => v,
+                None => {
+                    in_sync = false;
+                    break;
+                }
+            };
+            if !read_tag_value(&mut cursor, tag_type, name_id, name.as_deref(), &mut tags) {
+                in_sync = false;
+                break;
+            }
+        }
+        // A result may legitimately carry more than the cap; consume (and
+        // discard) the surplus tags so the cursor stays aligned for the next
+        // result record. Without this, tag_count > 256 desyncs the parser and
+        // every subsequent result decodes from the wrong offset (garbage
+        // hashes/names). Only safe to skip when the capped loop stayed in sync.
+        if in_sync && tag_count > tag_limit {
+            let mut discard = ServerResultTags::default();
+            for _ in tag_limit..tag_count {
+                let (name_id, tag_type, name) = match read_tag_header(&mut cursor) {
+                    Some(v) => v,
+                    None => {
+                        in_sync = false;
+                        break;
+                    }
+                };
+                if !read_tag_value(
+                    &mut cursor,
+                    tag_type,
+                    name_id,
+                    name.as_deref(),
+                    &mut discard,
+                ) {
+                    in_sync = false;
+                    break;
+                }
+            }
+        }
+
+        // If a tag failed to decode mid-record the cursor is no longer aligned
+        // to the next result; stop rather than decoding subsequent entries from
+        // a mid-tag offset (which would emit garbage rows). The surplus-tag
+        // path above keeps us aligned on success, so only a desync forces the
+        // break. Mirrors the UDP sibling in `server_udp.rs`.
+        last_in_sync = in_sync;
+        if !in_sync {
+            break;
+        }
+        records_read += 1;
+        if tags.file_name.is_empty() || tags.file_size.size == 0 {
+            continue;
+        }
+        results.push(ServerSearchResult {
+            file_hash,
+            client_id,
+            client_port,
+            file_name: tags.file_name,
+            file_size: tags.file_size.size,
+            source_count: tags.source_count,
+            complete_source_count: tags.complete_sources,
+            rating: tags.rating,
+            comment: tags.comment,
+            media: tags.media,
+        });
+    }
+
+    let aligned = records_read == count && last_in_sync;
+    let trailing = payload.len().saturating_sub(cursor.position() as usize);
+    let more = aligned && trailing == 1 && payload.last() == Some(&0x01);
+    Ok((results, more))
+}
+
+fn parse_found_sources(
+    payload: &[u8],
+    obfuscated: bool,
+) -> anyhow::Result<([u8; 16], Vec<ServerSource>)> {
+    if payload.len() < 17 {
+        anyhow::bail!(
+            "found_sources payload too short ({} bytes, need at least 17)",
+            payload.len()
+        );
+    }
+    let mut cursor = Cursor::new(payload);
+    let mut file_hash = [0u8; 16];
+    Read::read_exact(&mut cursor, &mut file_hash)?;
+    let count = ReadBytesExt::read_u8(&mut cursor)? as usize;
+    let mut sources = Vec::with_capacity(count);
+
+    for _ in 0..count {
+        // A truncated tail must not discard the sources we already parsed
+        // successfully: a short/garbled final record should still leave the
+        // earlier (valid) sources usable, matching eMule's tolerant parsing.
+        let id = match ReadBytesExt::read_u32::<LittleEndian>(&mut cursor) {
+            Ok(v) => v,
+            Err(_) => break,
+        };
+        let port = match ReadBytesExt::read_u16::<LittleEndian>(&mut cursor) {
+            Ok(v) => v,
+            Err(_) => break,
+        };
+        let crypt_options = if obfuscated {
+            match ReadBytesExt::read_u8(&mut cursor) {
+                Ok(v) => Some(v),
+                Err(_) => break,
+            }
+        } else {
+            None
+        };
+        let user_hash = if crypt_options.is_some_and(|opts| (opts & 0x80) != 0) {
+            let mut hash = [0u8; 16];
+            if Read::read_exact(&mut cursor, &mut hash).is_err() {
+                break;
+            }
+            Some(hash)
+        } else {
+            None
+        };
+        // Strip the 0x80 "hash follows" flag — only bits 0-2 are peer connect options
+        let connect_opts = crypt_options.map(|opts| opts & 0x7F);
+        if id < LOWID_THRESHOLD {
+            sources.push(ServerSource {
+                ip: String::new(),
+                port,
+                client_id: id,
+                crypt_options: connect_opts,
+                user_hash,
+            });
+        } else {
+            let ip = std::net::Ipv4Addr::from(id.to_le_bytes());
+            sources.push(ServerSource {
+                ip: ip.to_string(),
+                port,
+                client_id: 0,
+                crypt_options: connect_opts,
+                user_hash,
+            });
+        }
+    }
+
+    Ok((file_hash, sources))
+}
+
+async fn read_server_packet_timeout<R: AsyncReadExt + Unpin>(
+    reader: &mut R,
+) -> io::Result<(u8, Vec<u8>)> {
+    tokio::time::timeout(
+        std::time::Duration::from_secs(30),
+        read_server_packet(reader),
+    )
+    .await
+    .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "server read timed out"))?
+}
+
+const OP_PACKEDPROT: u8 = 0xD4;
+const MAX_UNCOMPRESSED_SERVER_PACKET: usize = 300_000;
+
+async fn read_server_packet<R: AsyncReadExt + Unpin>(reader: &mut R) -> io::Result<(u8, Vec<u8>)> {
+    let protocol = reader.read_u8().await?;
+    read_server_packet_after_protocol(reader, protocol).await
+}
+
+/// Await `read`, failing with `TimedOut` if it delivers nothing for
+/// [`SERVER_PACKET_IDLE_TIMEOUT_SECS`].
+///
+/// Applied per step rather than once around the whole body so that progress
+/// resets the clock: a slow but live transfer is never cut off, while a server
+/// that goes quiet mid-packet is detected without waiting out the total budget.
+pub(super) async fn read_step<T>(
+    read: impl std::future::Future<Output = io::Result<T>>,
+) -> io::Result<T> {
+    match tokio::time::timeout(
+        std::time::Duration::from_secs(SERVER_PACKET_IDLE_TIMEOUT_SECS),
+        read,
+    )
+    .await
+    {
+        Ok(result) => result,
+        Err(_) => Err(io::Error::new(
+            io::ErrorKind::TimedOut,
+            "server stopped sending mid-packet",
+        )),
+    }
+}
+
+/// Whether a server packet asks for sources or answers that, which the network
+/// loop counts as source exchange.
+fn is_source_packet(opcode: u8) -> bool {
+    matches!(opcode, OP_GETSOURCES | OP_GETSOURCES_OBFU | OP_FOUNDSOURCES | OP_FOUNDSOURCES_OBFU)
+}
+
+/// Count a packet received from the server, of `payload_len` bytes on the wire.
+pub(super) fn note_packet_received(opcode: u8, payload_len: usize) {
+    if !is_source_packet(opcode) {
+        crate::storage::statistics::server_session().record_download(6 + payload_len as u64);
+    }
+}
+
+/// Count a whole packet sent to the server.
+fn note_packet_sent(wire: &[u8]) {
+    if !wire.get(5).is_some_and(|opcode| is_source_packet(*opcode)) {
+        crate::storage::statistics::server_session().record_upload(wire.len() as u64);
+    }
+}
+
+/// The rest of a server packet, once its protocol byte has been consumed.
+///
+/// Split out so the reader can wait indefinitely for the *first* byte — where
+/// giving up provably consumed nothing — and read the remainder under a long,
+/// fatal budget. `read_exact` is not cancel-safe, so a deadline that fires
+/// anywhere after the first byte leaves the reader parked mid-payload with no
+/// way to resynchronize.
+async fn read_server_packet_after_protocol<R: AsyncReadExt + Unpin>(
+    reader: &mut R,
+    protocol: u8,
+) -> io::Result<(u8, Vec<u8>)> {
+    if protocol != OP_EDONKEYHEADER && protocol != OP_PACKEDPROT {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("unexpected server protocol byte: 0x{protocol:02X}"),
+        ));
+    }
+    let length = read_step(reader.read_u32_le()).await? as usize;
+    if length == 0 || length > 5 * 1024 * 1024 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "invalid server packet length",
+        ));
+    }
+    let opcode = read_step(reader.read_u8()).await?;
+    let payload_len = length - 1;
+    let mut payload = Vec::new();
+    if payload_len > 0 {
+        // Grow the buffer as bytes actually arrive rather than eagerly
+        // allocating the full declared length (up to 5 MiB). A slow/hostile
+        // server would otherwise pin that memory for the whole read window
+        // before sending a single byte.
+        payload.reserve(payload_len.min(64 * 1024));
+        let mut remaining = payload_len;
+        let mut chunk = [0u8; 32 * 1024];
+        while remaining > 0 {
+            let want = remaining.min(chunk.len());
+            read_step(reader.read_exact(&mut chunk[..want])).await?;
+            payload.extend_from_slice(&chunk[..want]);
+            remaining -= want;
+        }
+    }
+    note_packet_received(opcode, payload_len);
+
+    if protocol == OP_PACKEDPROT {
+        let decompressed =
+            decompress_server_payload(&payload).map_err(|e| unreadable_packet(opcode, e))?;
+        debug!(
+            "Decompressed server packet: opcode=0x{opcode:02X}, {payload_len} -> {} bytes",
+            decompressed.len()
+        );
+        Ok((opcode, decompressed))
+    } else {
+        Ok((opcode, payload))
+    }
+}
+
+/// A packed packet that would not inflate. It was read whole, so the stream is
+/// still in step: eMule drops just that packet (`CServerSocket::PacketReceived`)
+/// and goes on, where ending the session lost the server over one answer.
+#[derive(Debug)]
+pub(super) struct UnreadablePacket {
+    opcode: u8,
+    reason: String,
+}
+
+impl std::fmt::Display for UnreadablePacket {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "server packet 0x{:02X} would not decompress: {}", self.opcode, self.reason)
+    }
+}
+
+impl std::error::Error for UnreadablePacket {}
+
+pub(super) fn unreadable_packet(opcode: u8, e: io::Error) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, UnreadablePacket { opcode, reason: e.to_string() })
+}
+
+fn is_unreadable_packet(e: &io::Error) -> bool {
+    e.get_ref().is_some_and(|inner| inner.is::<UnreadablePacket>())
+}
+
+fn decompress_server_payload(compressed: &[u8]) -> io::Result<Vec<u8>> {
+    use flate2::read::ZlibDecoder;
+    use std::io::Read;
+
+    let mut decoder = ZlibDecoder::new(compressed);
+    let mut decompressed = Vec::new();
+    let mut buf = [0u8; 8192];
+    loop {
+        let n = decoder.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        decompressed.extend_from_slice(&buf[..n]);
+        if decompressed.len() > MAX_UNCOMPRESSED_SERVER_PACKET {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "decompressed server packet exceeds size limit",
+            ));
+        }
+    }
+    Ok(decompressed)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2679,1006 +3681,4 @@ mod tests {
         assert!(wide.len() <= MAX_RESULT_NAME_BYTES);
         assert!(wide.ends_with("\u{1F600}.mp3"));
     }
-}
-
-// CT_SERVER_FLAGS capability bits (from eMule Opcodes.h)
-const SRVCAP_ZLIB: u32 = 0x0001;
-const SRVCAP_NEWTAGS: u32 = 0x0008;
-const SRVCAP_UNICODE: u32 = 0x0010;
-const SRVCAP_LARGEFILES: u32 = 0x0100;
-const SRVCAP_SUPPORTCRYPT: u32 = 0x0200;
-const SRVCAP_REQUESTCRYPT: u32 = 0x0400;
-
-const CT_NAME: u8 = 0x01;
-const CT_VERSION: u8 = 0x11;
-const CT_SERVER_FLAGS: u8 = 0x20;
-const CT_EMULE_VERSION: u8 = 0xFB;
-
-fn build_login_request(user_hash: &[u8; 16], tcp_port: u16, nickname: &str, flags: u32) -> Vec<u8> {
-    let mut buf = Vec::with_capacity(128);
-
-    // eMule: WriteHash16 + WriteUInt32(clientID) + WriteUInt16(port)
-    buf.extend_from_slice(user_hash);
-    buf.extend_from_slice(&0u32.to_le_bytes()); // client ID 0 = request new
-    buf.extend_from_slice(&tcp_port.to_le_bytes());
-
-    // eMule sends exactly 4 tags
-    let tag_count: u32 = 4;
-    buf.extend_from_slice(&tag_count.to_le_bytes());
-
-    // Tag 1: CT_NAME (0x01) - nickname string
-    write_string_tag(&mut buf, CT_NAME, nickname);
-
-    // Tag 2: CT_VERSION (0x11) - EDONKEYVERSION = 0x3C
-    write_uint32_tag(&mut buf, CT_VERSION, 0x3C);
-
-    // Tag 3: CT_SERVER_FLAGS (0x20) - capability flags
-    write_uint32_tag(&mut buf, CT_SERVER_FLAGS, flags);
-
-    // Tag 4: CT_EMULE_VERSION (0xFB) - (compat << 24) | (major << 17) | (minor << 10) | (update << 7)
-    // Claim 0.50a (last official eMule release) — must match build_hello_inner.
-    // The update field is the letter's offset from 'a' (`Emule.cpp:316`), so
-    // 'a' is 0.
-    let emule_version: u32 = 50u32 << 10;
-    write_uint32_tag(&mut buf, CT_EMULE_VERSION, emule_version);
-
-    buf
-}
-
-fn write_string_tag(buf: &mut Vec<u8>, name_id: u8, value: &str) {
-    buf.push(0x02); // TAGTYPE_STRING
-    buf.extend_from_slice(&1u16.to_le_bytes()); // name length = 1
-    buf.push(name_id);
-    // Truncate at a UTF-8 char boundary rather than an arbitrary byte
-    // offset, so an overlong value never splits a multi-byte codepoint
-    // (the receiving peer decodes this as UTF-8 and would otherwise show
-    // a mangled/replacement-character tail).
-    let max_len = u16::MAX as usize;
-    let clamped = if value.len() <= max_len {
-        value
-    } else {
-        let mut end = max_len;
-        while end > 0 && !value.is_char_boundary(end) {
-            end -= 1;
-        }
-        &value[..end]
-    };
-    let clamped = clamped.as_bytes();
-    buf.extend_from_slice(&(clamped.len() as u16).to_le_bytes());
-    buf.extend_from_slice(clamped);
-}
-
-fn write_uint32_tag(buf: &mut Vec<u8>, name_id: u8, value: u32) {
-    buf.push(0x03); // TAGTYPE_UINT32
-    buf.extend_from_slice(&1u16.to_le_bytes()); // name length = 1
-    buf.push(name_id);
-    buf.extend_from_slice(&value.to_le_bytes());
-}
-
-// ---------------------------------------------------------------------------
-// Boolean search tree reference encoder (L12), test builds only
-// ---------------------------------------------------------------------------
-
-// The two ED2K search comparison operators `write_search_node` emits
-// (SearchFile.h).
-#[cfg(test)]
-const ED2K_SEARCH_OP_GREATER_EQUAL: u8 = 0x03;
-#[cfg(test)]
-const ED2K_SEARCH_OP_LESS_EQUAL: u8 = 0x04;
-
-// Wire-format node type bytes for the search tree, read by
-// `write_search_node`. An operator node is `SEARCH_NODE_OPERATOR` followed by
-// one of the `SEARCH_BOOL_*` bytes.
-#[cfg(test)]
-const SEARCH_NODE_OPERATOR: u8 = 0x00;
-#[cfg(test)]
-const SEARCH_BOOL_AND: u8 = 0x00;
-#[cfg(test)]
-const SEARCH_BOOL_OR: u8 = 0x01;
-#[cfg(test)]
-const SEARCH_BOOL_NOT: u8 = 0x02;
-#[cfg(test)]
-const SEARCH_LEAF_STRING: u8 = 0x01;
-#[cfg(test)]
-const SEARCH_LEAF_META_STRING: u8 = 0x02;
-#[cfg(test)]
-const SEARCH_LEAF_META_UINT32: u8 = 0x03;
-
-// Single-byte tag-name IDs used inside search meta constraints. Read only by
-// `write_search_node`, same as the node bytes above.
-#[cfg(test)]
-const FT_FILESIZE_TAG: u8 = 0x02;
-#[cfg(test)]
-const FT_FILETYPE_TAG: u8 = 0x03;
-#[cfg(test)]
-const FT_FILEFORMAT_TAG: u8 = 0x04;
-#[cfg(test)]
-const FT_SOURCES_TAG: u8 = 0x15;
-
-/// A boolean search expression tree matching eMule's OP_SEARCHREQUEST wire format.
-///
-/// Operators carry two children (prefix notation on the wire: operator byte,
-/// then left subtree, then right subtree).  Leaf nodes encode either a plain
-/// search string or a typed meta-constraint (size, type, extension, sources).
-///
-/// Test builds only: live searches serialize through
-/// [`crate::network::kad::messages::build_search_expression_with_node`], which
-/// also covers Kad and 64-bit size leaves, and go out via
-/// [`ServerLink::send_search_expr_bytes`]. This tree and its helpers let the
-/// `search_tree_*` tests pin the eD2K search wire format byte for byte,
-/// independently of that shared builder — which is what would catch the shared
-/// builder drifting away from what eD2K servers accept.
-#[cfg(test)]
-#[derive(Debug, Clone)]
-pub enum SearchExpression {
-    String(String),
-    And(Box<SearchExpression>, Box<SearchExpression>),
-    Or(Box<SearchExpression>, Box<SearchExpression>),
-    Not(Box<SearchExpression>, Box<SearchExpression>),
-    MinSize(u64),
-    MaxSize(u64),
-    FileType(String),
-    FileExtension(String),
-    MinAvailability(u32),
-}
-
-/// Serialize a [`SearchExpression`] tree into the eMule search-request wire
-/// format suitable for use as the payload of an `OP_SEARCHREQUEST` packet.
-///
-/// Called by the `search_tree_*` tests only — see [`SearchExpression`].
-#[cfg(test)]
-pub fn build_search_tree(expr: &SearchExpression) -> Vec<u8> {
-    let mut buf = Vec::new();
-    write_search_node(&mut buf, expr);
-    buf
-}
-
-// Reached only through `build_search_tree`, and recursively from itself.
-#[cfg(test)]
-fn write_search_node(buf: &mut Vec<u8>, expr: &SearchExpression) {
-    match expr {
-        SearchExpression::String(s) => {
-            buf.push(SEARCH_LEAF_STRING);
-            let bytes = s.as_bytes();
-            let max_len = bytes.len().min(u16::MAX as usize);
-            let clamped_len = truncate_utf8_safe(bytes, max_len);
-            buf.extend_from_slice(&(clamped_len as u16).to_le_bytes());
-            buf.extend_from_slice(&bytes[..clamped_len]);
-        }
-        SearchExpression::And(left, right) => {
-            buf.extend([SEARCH_NODE_OPERATOR, SEARCH_BOOL_AND]);
-            write_search_node(buf, left);
-            write_search_node(buf, right);
-        }
-        SearchExpression::Or(left, right) => {
-            buf.extend([SEARCH_NODE_OPERATOR, SEARCH_BOOL_OR]);
-            write_search_node(buf, left);
-            write_search_node(buf, right);
-        }
-        SearchExpression::Not(left, right) => {
-            buf.extend([SEARCH_NODE_OPERATOR, SEARCH_BOOL_NOT]);
-            write_search_node(buf, left);
-            write_search_node(buf, right);
-        }
-        SearchExpression::MinSize(size) => {
-            let clamped = (*size).min(u32::MAX as u64) as u32;
-            write_search_meta_uint32(buf, clamped, ED2K_SEARCH_OP_GREATER_EQUAL, FT_FILESIZE_TAG);
-        }
-        SearchExpression::MaxSize(size) => {
-            let clamped = (*size).min(u32::MAX as u64) as u32;
-            write_search_meta_uint32(buf, clamped, ED2K_SEARCH_OP_LESS_EQUAL, FT_FILESIZE_TAG);
-        }
-        SearchExpression::FileType(t) => {
-            write_search_meta_string(buf, t, FT_FILETYPE_TAG);
-        }
-        SearchExpression::FileExtension(ext) => {
-            write_search_meta_string(buf, ext, FT_FILEFORMAT_TAG);
-        }
-        SearchExpression::MinAvailability(avail) => {
-            write_search_meta_uint32(buf, *avail, ED2K_SEARCH_OP_GREATER_EQUAL, FT_SOURCES_TAG);
-        }
-    }
-}
-
-/// Find the largest byte index <= max_len that doesn't split a multi-byte UTF-8 codepoint.
-///
-/// Only `write_search_node` calls it.
-#[cfg(test)]
-fn truncate_utf8_safe(bytes: &[u8], max_len: usize) -> usize {
-    let mut len = max_len.min(bytes.len());
-    while len > 0 && (bytes[len - 1] & 0xC0) == 0x80 {
-        len -= 1;
-    }
-    if len > 0 && bytes[len - 1] >= 0xC0 {
-        let start = len - 1;
-        let expected = if bytes[start] < 0xE0 {
-            2
-        } else if bytes[start] < 0xF0 {
-            3
-        } else {
-            4
-        };
-        if start + expected > max_len {
-            len = start;
-        }
-    }
-    len
-}
-
-/// Wire format: `0x03 | value(u32 LE) | comparison_op(u8) | tag_name_len(u16 LE) | tag_name`
-///
-/// Only `write_search_node` calls it.
-#[cfg(test)]
-fn write_search_meta_uint32(buf: &mut Vec<u8>, value: u32, op: u8, tag_name_id: u8) {
-    buf.push(SEARCH_LEAF_META_UINT32);
-    buf.extend_from_slice(&value.to_le_bytes());
-    buf.push(op);
-    buf.extend_from_slice(&1u16.to_le_bytes());
-    buf.push(tag_name_id);
-}
-
-/// Wire format: `0x02 | value_len(u16 LE) | value | tag_name_len(u16 LE) | tag_name`
-///
-/// Only `write_search_node` calls it.
-#[cfg(test)]
-fn write_search_meta_string(buf: &mut Vec<u8>, value: &str, tag_name_id: u8) {
-    buf.push(SEARCH_LEAF_META_STRING);
-    let bytes = value.as_bytes();
-    buf.extend_from_slice(&(bytes.len() as u16).to_le_bytes());
-    buf.extend_from_slice(bytes);
-    buf.extend_from_slice(&1u16.to_le_bytes());
-    buf.push(tag_name_id);
-}
-
-/// Read one eMule-style tag (supports both old and "new tags" compressed format).
-/// Returns (name_id, tag_type, was read successfully).
-fn read_tag_header(cursor: &mut Cursor<&[u8]>) -> Option<(u8, u8, Option<String>)> {
-    let raw_type = ReadBytesExt::read_u8(cursor).ok()?;
-
-    if raw_type & 0x80 != 0 {
-        // New tag format: high bit set → single-byte name follows, type is low 7 bits
-        let tag_type = raw_type & 0x7F;
-        let name_id = ReadBytesExt::read_u8(cursor).ok()?;
-        Some((name_id, tag_type, None))
-    } else {
-        // Old format: u16 name length + name bytes
-        let name_len = ReadBytesExt::read_u16::<LittleEndian>(cursor).ok()? as usize;
-        // Cap the name length before allocating: a hostile/buggy server can
-        // advertise name_len up to 65535 on every tag (256 tags/result), and
-        // `vec![0u8; name_len]` is allocated before the read can fail. eMule
-        // tag names are tiny; 256 matches `messages.rs` MAX_TAG_NAME_LEN.
-        const MAX_TAG_NAME_LEN: usize = 256;
-        if name_len > MAX_TAG_NAME_LEN {
-            return None;
-        }
-        if name_len == 1 {
-            let name_id = ReadBytesExt::read_u8(cursor).ok()?;
-            Some((name_id, raw_type, None))
-        } else {
-            // Preserve the string name: ED2K servers send media metadata under
-            // string tag names ("Artist"/"length"/"bitrate"/"codec"/...), which
-            // map to no single-byte id. Lowercased so the caller can match
-            // case-insensitively.
-            let mut name_buf = vec![0u8; name_len];
-            Read::read_exact(cursor, &mut name_buf).ok()?;
-            let name = String::from_utf8_lossy(&name_buf).to_ascii_lowercase();
-            Some((0u8, raw_type, Some(name)))
-        }
-    }
-}
-
-/// FT_FILESIZE (0x02) and FT_FILESIZE_HI (0x3A) as eMule reads them
-/// (`SearchFile.cpp`): at whatever integer width they came in, since eMule's
-/// tag writer puts a small value such as a high half of 1 in one byte; in
-/// either order; and a 64-bit FT_FILESIZE as the whole size, which leaves
-/// FT_FILESIZE_HI unread.
-#[derive(Default, Clone, Copy)]
-pub(super) struct FileSizeTags {
-    pub(super) size: u64,
-    whole: bool,
-}
-
-impl FileSizeTags {
-    /// Take `value` when `name_id` is one of the two size tags, and say so.
-    /// `wide` is a 64-bit integer tag.
-    pub(super) fn apply(&mut self, name_id: u8, value: u64, wide: bool) -> bool {
-        match name_id {
-            0x02 if wide => {
-                self.size = value;
-                self.whole = true;
-            }
-            0x02 if !self.whole => {
-                self.size = (self.size & 0xFFFF_FFFF_0000_0000) | (value & 0xFFFF_FFFF)
-            }
-            0x3A if !self.whole => {
-                self.size = (self.size & 0xFFFF_FFFF) | ((value & 0xFFFF_FFFF) << 32)
-            }
-            0x02 | 0x3A => {}
-            _ => return false,
-        }
-        true
-    }
-}
-
-/// Accumulator for the per-result tags we care about (filled across the tag
-/// loop, then moved into a [`ServerSearchResult`]).
-#[derive(Default)]
-struct ServerResultTags {
-    file_name: String,
-    file_size: FileSizeTags,
-    source_count: u32,
-    complete_sources: u32,
-    rating: Option<u8>,
-    comment: Option<String>,
-    media: crate::types::MediaMetadata,
-}
-
-/// Parse an eMule media-length string ("h:mm:ss" / "mm:ss" / "ss") into whole
-/// seconds (matches `ConvertED2KTag` in eMule's SearchFile.cpp).
-fn parse_media_length_str(s: &str) -> Option<u32> {
-    let parts: Vec<u32> = s
-        .split(':')
-        .map(|p| p.trim().parse::<u32>().ok())
-        .collect::<Option<Vec<u32>>>()?;
-    match parts.as_slice() {
-        // Saturating: a garbage wire string ("99999:99999:99999") would
-        // otherwise wrap in release and report a nonsense duration.
-        [h, m, sec] => Some(
-            h.saturating_mul(3600)
-                .saturating_add(m.saturating_mul(60))
-                .saturating_add(*sec),
-        ),
-        [m, sec] => Some(m.saturating_mul(60).saturating_add(*sec)),
-        [sec] => Some(*sec),
-        _ => None,
-    }
-}
-
-/// Longest file name a server search result keeps, in characters.
-///
-/// The row has one name, used for display and as the name a download starts
-/// under, and `start_download` already cuts that to 255 bytes, so nothing a
-/// download can use is lost; 8192 characters of name only ever reached the
-/// results table.
-pub(crate) const MAX_RESULT_NAME_CHARS: usize = 512;
-/// And in bytes: `mark_spam` refuses a name longer than this
-/// (`MAX_MARK_SPAM_FILENAME`), so a row past it could not be marked.
-pub(crate) const MAX_RESULT_NAME_BYTES: usize = 1024;
-
-/// `name` cut to [`MAX_RESULT_NAME_CHARS`] and [`MAX_RESULT_NAME_BYTES`],
-/// keeping a short extension so the row still has the file type and extension
-/// the filters and download read.
-pub(crate) fn cap_result_name(name: String) -> String {
-    if name.chars().count() <= MAX_RESULT_NAME_CHARS && name.len() <= MAX_RESULT_NAME_BYTES {
-        return name;
-    }
-    let ext = name
-        .rsplit_once('.')
-        .map(|(_, ext)| ext)
-        .filter(|ext| !ext.is_empty() && ext.chars().count() <= 16 && !ext.contains(' '));
-    let (chars_left, bytes_left) = match ext {
-        Some(ext) => (
-            MAX_RESULT_NAME_CHARS - ext.chars().count() - 1,
-            MAX_RESULT_NAME_BYTES - ext.len() - 1,
-        ),
-        None => (MAX_RESULT_NAME_CHARS, MAX_RESULT_NAME_BYTES),
-    };
-    let mut stem = String::new();
-    for c in name.chars().take(chars_left) {
-        if stem.len() + c.len_utf8() > bytes_left {
-            break;
-        }
-        stem.push(c);
-    }
-    match ext {
-        Some(ext) => format!("{stem}.{ext}"),
-        None => stem,
-    }
-}
-
-/// A string tag's bytes as text: UTF-8, which every Unicode server sends, with
-/// any byte that is not part of valid UTF-8 read as Windows-1252, the code page
-/// servers without Unicode support relay most Western names in. One stray
-/// byte costs only itself.
-pub(crate) fn decode_wire_text(bytes: &[u8]) -> String {
-    let mut text = String::with_capacity(bytes.len());
-    for chunk in bytes.utf8_chunks() {
-        text.push_str(chunk.valid());
-        text.extend(chunk.invalid().iter().map(|&b| cp1252_char(b)));
-    }
-    text
-}
-
-fn cp1252_char(byte: u8) -> char {
-    // 0x80..=0x9F; the five bytes Windows-1252 leaves undefined map to the C1
-    // control of the same value, as WHATWG's decoder does.
-    const HIGH: [char; 32] = [
-        '\u{20AC}', '\u{0081}', '\u{201A}', '\u{0192}', '\u{201E}', '\u{2026}', '\u{2020}',
-        '\u{2021}', '\u{02C6}', '\u{2030}', '\u{0160}', '\u{2039}', '\u{0152}', '\u{008D}',
-        '\u{017D}', '\u{008F}', '\u{0090}', '\u{2018}', '\u{2019}', '\u{201C}', '\u{201D}',
-        '\u{2022}', '\u{2013}', '\u{2014}', '\u{02DC}', '\u{2122}', '\u{0161}', '\u{203A}',
-        '\u{0153}', '\u{009D}', '\u{017E}', '\u{0178}',
-    ];
-    match byte {
-        0x80..=0x9F => HIGH[usize::from(byte - 0x80)],
-        _ => char::from(byte),
-    }
-}
-
-impl ServerResultTags {
-    /// Route a decoded string value to the right field by tag id (KAD-style
-    /// byte ids) or, for old-format tags, by lowercased name.
-    fn apply_string(&mut self, name_id: u8, name: Option<&str>, value: String) {
-        let value = crate::security::sanitize_remote_text(&value, 8192);
-        if name_id == 0x01 {
-            self.file_name = cap_result_name(value);
-            return;
-        }
-        if value.is_empty() {
-            return;
-        }
-        let is = |n: &str| name == Some(n);
-        match name_id {
-            0xF6 => self.comment = Some(value),
-            0xD0 => self.media.artist = Some(value),
-            0xD1 => self.media.album = Some(value),
-            0xD2 => self.media.title = Some(value),
-            0xD5 => self.media.codec = Some(value),
-            0xD3 => self.media.duration = parse_media_length_str(&value),
-            _ if is("comment") || is("description") => self.comment = Some(value),
-            _ if is("artist") => self.media.artist = Some(value),
-            _ if is("album") => self.media.album = Some(value),
-            _ if is("title") => self.media.title = Some(value),
-            _ if is("codec") => self.media.codec = Some(value),
-            _ if is("length") => self.media.duration = parse_media_length_str(&value),
-            _ => {}
-        }
-    }
-
-    /// Route a decoded unsigned-int value to the right field by tag id or name.
-    fn apply_uint(&mut self, name_id: u8, name: Option<&str>, value: u64) {
-        let is = |n: &str| name == Some(n);
-        // Clamp rather than `as`-truncate, exactly as the UDP parser for these
-        // same tag ids does (`server_udp.rs::apply_udp_uint_tag`), so an
-        // oversized wire value lands somewhere predictable instead of wrapping
-        // into an arbitrary one (a truncated 256 reads as 0 stars, 261 as 5).
-        // FT_FILERATING is the low byte (`1..=5`); packed DWORDs also carry a
-        // vote count in the upper bytes, so clamping the whole integer with
-        // `min(5)` used to map those to five stars.
-        match name_id {
-            0x15 => self.source_count = value.min(u32::MAX as u64) as u32,
-            0x30 => self.complete_sources = value.min(u32::MAX as u64) as u32,
-            0xD3 if value > 0 => self.media.duration = Some(value as u32),
-            0xD4 if value > 0 => self.media.bitrate = Some(value as u32),
-            0xF7 => self.rating = super::comments::unpack_file_rating(value),
-            _ if is("bitrate") && value > 0 => self.media.bitrate = Some(value as u32),
-            _ if is("length") && value > 0 => self.media.duration = Some(value as u32),
-            _ if (is("filerating") || is("rating")) => {
-                self.rating = super::comments::unpack_file_rating(value)
-            }
-            _ => {}
-        }
-    }
-}
-
-/// Read and skip a tag value, extracting file metadata we care about.
-/// Handles all eMule tag types including TAGTYPE_STR1..STR16 (0x11..0x20).
-fn read_tag_value(
-    cursor: &mut Cursor<&[u8]>,
-    tag_type: u8,
-    name_id: u8,
-    name: Option<&str>,
-    sink: &mut ServerResultTags,
-) -> bool {
-    match tag_type {
-        // TAGTYPE_HASH (0x01)
-        0x01 => {
-            let mut buf = [0u8; 16];
-            Read::read_exact(cursor, &mut buf).is_ok()
-        }
-        // TAGTYPE_STRING (0x02)
-        0x02 => {
-            let slen = match ReadBytesExt::read_u16::<LittleEndian>(cursor) {
-                Ok(v) => v as usize,
-                Err(_) => return false,
-            };
-            let start = cursor.position() as usize;
-            let end = start.saturating_add(slen);
-            if end > cursor.get_ref().len() {
-                return false;
-            }
-            let bytes = cursor.get_ref().get(start..end).unwrap_or(&[]);
-            cursor.set_position(end as u64);
-            sink.apply_string(name_id, name, decode_wire_text(bytes));
-            true
-        }
-        // TAGTYPE_UINT32 (0x03)
-        0x03 => {
-            let v = match ReadBytesExt::read_u32::<LittleEndian>(cursor) {
-                Ok(v) => v,
-                Err(_) => return false,
-            };
-            if !sink.file_size.apply(name_id, v as u64, false) {
-                sink.apply_uint(name_id, name, v as u64);
-            }
-            true
-        }
-        // TAGTYPE_FLOAT32 (0x04)
-        0x04 => {
-            let mut buf = [0u8; 4];
-            Read::read_exact(cursor, &mut buf).is_ok()
-        }
-        // TAGTYPE_BOOL (0x05)
-        0x05 => {
-            let _ = ReadBytesExt::read_u8(cursor);
-            true
-        }
-        // TAGTYPE_BOOLARRAY (0x06): u16 bit count followed by ceil(count/8)
-        // bytes. We don't consume the bits, but we MUST advance past them —
-        // returning `false` here (as the previous `_ => false` did) aborted
-        // the whole tag loop for the result, dropping the file_size/file_name
-        // tags that follow. Matches `server_udp.rs`.
-        0x06 => {
-            if let Ok(count) = ReadBytesExt::read_u16::<LittleEndian>(cursor) {
-                let skip = (count as usize + 7) / 8;
-                let pos = cursor.position() as usize;
-                let len = cursor.get_ref().len();
-                if let Some(end) = pos.checked_add(skip) {
-                    if end <= len {
-                        cursor.set_position(end as u64);
-                        return true;
-                    }
-                }
-            }
-            false
-        }
-        // TAGTYPE_BLOB (0x07)
-        0x07 => {
-            if let Ok(blob_len) = ReadBytesExt::read_u32::<LittleEndian>(cursor) {
-                let skip = blob_len as usize;
-                let pos = cursor.position() as usize;
-                let len = cursor.get_ref().len();
-                // checked_add: avoid pos+skip wrapping on 32-bit usize, which
-                // could let a bogus length pass the `<= len` gate.
-                if let Some(end) = pos.checked_add(skip) {
-                    if end <= len {
-                        cursor.set_position(end as u64);
-                        return true;
-                    }
-                }
-            }
-            false
-        }
-        // TAGTYPE_UINT16 (0x08)
-        0x08 => {
-            if let Ok(v) = ReadBytesExt::read_u16::<LittleEndian>(cursor) {
-                if !sink.file_size.apply(name_id, v as u64, false) {
-                    sink.apply_uint(name_id, name, v as u64);
-                }
-                true
-            } else {
-                false
-            }
-        }
-        // TAGTYPE_UINT8 (0x09)
-        0x09 => {
-            if let Ok(v) = ReadBytesExt::read_u8(cursor) {
-                if !sink.file_size.apply(name_id, v as u64, false) {
-                    sink.apply_uint(name_id, name, v as u64);
-                }
-                true
-            } else {
-                false
-            }
-        }
-        // TAGTYPE_BSOB (0x0A)
-        0x0A => {
-            if let Ok(bsob_len) = ReadBytesExt::read_u8(cursor) {
-                let skip = bsob_len as usize;
-                let pos = cursor.position() as usize;
-                let len = cursor.get_ref().len();
-                if let Some(end) = pos.checked_add(skip) {
-                    if end <= len {
-                        cursor.set_position(end as u64);
-                        return true;
-                    }
-                }
-            }
-            false
-        }
-        // TAGTYPE_UINT64 (0x0B)
-        0x0B => {
-            if let Ok(v) = ReadBytesExt::read_u64::<LittleEndian>(cursor) {
-                if !sink.file_size.apply(name_id, v, true) {
-                    sink.apply_uint(name_id, name, v);
-                }
-                true
-            } else {
-                false
-            }
-        }
-        // TAGTYPE_STR1..TAGTYPE_STR16 (0x11..0x20) — string with length embedded in type
-        t if (0x11..=0x20).contains(&t) => {
-            let slen = (t - 0x11 + 1) as usize;
-            let mut sbuf = vec![0u8; slen];
-            if Read::read_exact(cursor, &mut sbuf).is_err() {
-                return false;
-            }
-            sink.apply_string(name_id, name, decode_wire_text(&sbuf));
-            true
-        }
-        _ => false,
-    }
-}
-
-/// The results in one `OP_SEARCHRESULT`, and whether the server says it has
-/// more to give.
-///
-/// The flag is the single byte eMule reads after the last record
-/// (`SearchList.cpp:264-281`): 0x01 means more, 0x00 or anything else does
-/// not. It is only meaningful if every declared record was read in step, so a
-/// truncated or desynchronised answer never asks for another page.
-///
-/// A record is kept only when all its tags were read and it names a file and
-/// a size: a record cut short by a bad tag has lost whatever followed it.
-pub(crate) fn parse_search_result(
-    payload: &[u8],
-) -> anyhow::Result<(Vec<ServerSearchResult>, bool)> {
-    parse_offered_files(payload, 1000)
-}
-
-/// Same `<count 4>(<HASH 16><ID 4><PORT 2><tags>)` record stream as
-/// [`parse_search_result`], with a caller-chosen cap on records read — eMule
-/// uses the identical layout for `OP_ASKSHAREDFILESANSWER` and
-/// `OP_ASKSHAREDFILESDIRANS`, where a peer's library can exceed a server
-/// search page.
-pub(crate) fn parse_offered_files(
-    payload: &[u8],
-    max_results: usize,
-) -> anyhow::Result<(Vec<ServerSearchResult>, bool)> {
-    let mut cursor = Cursor::new(payload);
-    let count = ReadBytesExt::read_u32::<LittleEndian>(&mut cursor)? as usize;
-    let limit = count.min(max_results);
-    let mut results = Vec::with_capacity(limit.min(4096));
-    let mut records_read = 0usize;
-    let mut last_in_sync = true;
-
-    for _ in 0..limit {
-        let mut file_hash = [0u8; 16];
-        if Read::read_exact(&mut cursor, &mut file_hash).is_err() {
-            break;
-        }
-        let client_id = match ReadBytesExt::read_u32::<LittleEndian>(&mut cursor) {
-            Ok(v) => v,
-            Err(_) => break,
-        };
-        let client_port = match ReadBytesExt::read_u16::<LittleEndian>(&mut cursor) {
-            Ok(v) => v,
-            Err(_) => break,
-        };
-
-        let tag_count = match ReadBytesExt::read_u32::<LittleEndian>(&mut cursor) {
-            Ok(v) => v,
-            Err(_) => break,
-        };
-        const MAX_DECLARED_RESULT_TAGS: u32 = 4096;
-        if tag_count > MAX_DECLARED_RESULT_TAGS {
-            debug!(
-                "Dropping search-result record with excessive tag count {tag_count} (cap {MAX_DECLARED_RESULT_TAGS})"
-            );
-            break;
-        }
-        let mut tags = ServerResultTags::default();
-
-        let tag_limit = tag_count.min(256);
-        let mut in_sync = true;
-        for _ in 0..tag_limit {
-            let (name_id, tag_type, name) = match read_tag_header(&mut cursor) {
-                Some(v) => v,
-                None => {
-                    in_sync = false;
-                    break;
-                }
-            };
-            if !read_tag_value(&mut cursor, tag_type, name_id, name.as_deref(), &mut tags) {
-                in_sync = false;
-                break;
-            }
-        }
-        // A result may legitimately carry more than the cap; consume (and
-        // discard) the surplus tags so the cursor stays aligned for the next
-        // result record. Without this, tag_count > 256 desyncs the parser and
-        // every subsequent result decodes from the wrong offset (garbage
-        // hashes/names). Only safe to skip when the capped loop stayed in sync.
-        if in_sync && tag_count > tag_limit {
-            let mut discard = ServerResultTags::default();
-            for _ in tag_limit..tag_count {
-                let (name_id, tag_type, name) = match read_tag_header(&mut cursor) {
-                    Some(v) => v,
-                    None => {
-                        in_sync = false;
-                        break;
-                    }
-                };
-                if !read_tag_value(
-                    &mut cursor,
-                    tag_type,
-                    name_id,
-                    name.as_deref(),
-                    &mut discard,
-                ) {
-                    in_sync = false;
-                    break;
-                }
-            }
-        }
-
-        // If a tag failed to decode mid-record the cursor is no longer aligned
-        // to the next result; stop rather than decoding subsequent entries from
-        // a mid-tag offset (which would emit garbage rows). The surplus-tag
-        // path above keeps us aligned on success, so only a desync forces the
-        // break. Mirrors the UDP sibling in `server_udp.rs`.
-        last_in_sync = in_sync;
-        if !in_sync {
-            break;
-        }
-        records_read += 1;
-        if tags.file_name.is_empty() || tags.file_size.size == 0 {
-            continue;
-        }
-        results.push(ServerSearchResult {
-            file_hash,
-            client_id,
-            client_port,
-            file_name: tags.file_name,
-            file_size: tags.file_size.size,
-            source_count: tags.source_count,
-            complete_source_count: tags.complete_sources,
-            rating: tags.rating,
-            comment: tags.comment,
-            media: tags.media,
-        });
-    }
-
-    let aligned = records_read == count && last_in_sync;
-    let trailing = payload.len().saturating_sub(cursor.position() as usize);
-    let more = aligned && trailing == 1 && payload.last() == Some(&0x01);
-    Ok((results, more))
-}
-
-fn parse_found_sources(
-    payload: &[u8],
-    obfuscated: bool,
-) -> anyhow::Result<([u8; 16], Vec<ServerSource>)> {
-    if payload.len() < 17 {
-        anyhow::bail!(
-            "found_sources payload too short ({} bytes, need at least 17)",
-            payload.len()
-        );
-    }
-    let mut cursor = Cursor::new(payload);
-    let mut file_hash = [0u8; 16];
-    Read::read_exact(&mut cursor, &mut file_hash)?;
-    let count = ReadBytesExt::read_u8(&mut cursor)? as usize;
-    let mut sources = Vec::with_capacity(count);
-
-    for _ in 0..count {
-        // A truncated tail must not discard the sources we already parsed
-        // successfully: a short/garbled final record should still leave the
-        // earlier (valid) sources usable, matching eMule's tolerant parsing.
-        let id = match ReadBytesExt::read_u32::<LittleEndian>(&mut cursor) {
-            Ok(v) => v,
-            Err(_) => break,
-        };
-        let port = match ReadBytesExt::read_u16::<LittleEndian>(&mut cursor) {
-            Ok(v) => v,
-            Err(_) => break,
-        };
-        let crypt_options = if obfuscated {
-            match ReadBytesExt::read_u8(&mut cursor) {
-                Ok(v) => Some(v),
-                Err(_) => break,
-            }
-        } else {
-            None
-        };
-        let user_hash = if crypt_options.is_some_and(|opts| (opts & 0x80) != 0) {
-            let mut hash = [0u8; 16];
-            if Read::read_exact(&mut cursor, &mut hash).is_err() {
-                break;
-            }
-            Some(hash)
-        } else {
-            None
-        };
-        // Strip the 0x80 "hash follows" flag — only bits 0-2 are peer connect options
-        let connect_opts = crypt_options.map(|opts| opts & 0x7F);
-        if id < LOWID_THRESHOLD {
-            sources.push(ServerSource {
-                ip: String::new(),
-                port,
-                client_id: id,
-                crypt_options: connect_opts,
-                user_hash,
-            });
-        } else {
-            let ip = std::net::Ipv4Addr::from(id.to_le_bytes());
-            sources.push(ServerSource {
-                ip: ip.to_string(),
-                port,
-                client_id: 0,
-                crypt_options: connect_opts,
-                user_hash,
-            });
-        }
-    }
-
-    Ok((file_hash, sources))
-}
-
-async fn read_server_packet_timeout<R: AsyncReadExt + Unpin>(
-    reader: &mut R,
-) -> io::Result<(u8, Vec<u8>)> {
-    tokio::time::timeout(
-        std::time::Duration::from_secs(30),
-        read_server_packet(reader),
-    )
-    .await
-    .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "server read timed out"))?
-}
-
-const OP_PACKEDPROT: u8 = 0xD4;
-const MAX_UNCOMPRESSED_SERVER_PACKET: usize = 300_000;
-
-async fn read_server_packet<R: AsyncReadExt + Unpin>(reader: &mut R) -> io::Result<(u8, Vec<u8>)> {
-    let protocol = reader.read_u8().await?;
-    read_server_packet_after_protocol(reader, protocol).await
-}
-
-/// Await `read`, failing with `TimedOut` if it delivers nothing for
-/// [`SERVER_PACKET_IDLE_TIMEOUT_SECS`].
-///
-/// Applied per step rather than once around the whole body so that progress
-/// resets the clock: a slow but live transfer is never cut off, while a server
-/// that goes quiet mid-packet is detected without waiting out the total budget.
-pub(super) async fn read_step<T>(
-    read: impl std::future::Future<Output = io::Result<T>>,
-) -> io::Result<T> {
-    match tokio::time::timeout(
-        std::time::Duration::from_secs(SERVER_PACKET_IDLE_TIMEOUT_SECS),
-        read,
-    )
-    .await
-    {
-        Ok(result) => result,
-        Err(_) => Err(io::Error::new(
-            io::ErrorKind::TimedOut,
-            "server stopped sending mid-packet",
-        )),
-    }
-}
-
-/// Whether a server packet asks for sources or answers that, which the network
-/// loop counts as source exchange.
-fn is_source_packet(opcode: u8) -> bool {
-    matches!(opcode, OP_GETSOURCES | OP_GETSOURCES_OBFU | OP_FOUNDSOURCES | OP_FOUNDSOURCES_OBFU)
-}
-
-/// Count a packet received from the server, of `payload_len` bytes on the wire.
-pub(super) fn note_packet_received(opcode: u8, payload_len: usize) {
-    if !is_source_packet(opcode) {
-        crate::storage::statistics::server_session().record_download(6 + payload_len as u64);
-    }
-}
-
-/// Count a whole packet sent to the server.
-fn note_packet_sent(wire: &[u8]) {
-    if !wire.get(5).is_some_and(|opcode| is_source_packet(*opcode)) {
-        crate::storage::statistics::server_session().record_upload(wire.len() as u64);
-    }
-}
-
-/// The rest of a server packet, once its protocol byte has been consumed.
-///
-/// Split out so the reader can wait indefinitely for the *first* byte — where
-/// giving up provably consumed nothing — and read the remainder under a long,
-/// fatal budget. `read_exact` is not cancel-safe, so a deadline that fires
-/// anywhere after the first byte leaves the reader parked mid-payload with no
-/// way to resynchronize.
-async fn read_server_packet_after_protocol<R: AsyncReadExt + Unpin>(
-    reader: &mut R,
-    protocol: u8,
-) -> io::Result<(u8, Vec<u8>)> {
-    if protocol != OP_EDONKEYHEADER && protocol != OP_PACKEDPROT {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            format!("unexpected server protocol byte: 0x{protocol:02X}"),
-        ));
-    }
-    let length = read_step(reader.read_u32_le()).await? as usize;
-    if length == 0 || length > 5 * 1024 * 1024 {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "invalid server packet length",
-        ));
-    }
-    let opcode = read_step(reader.read_u8()).await?;
-    let payload_len = length - 1;
-    let mut payload = Vec::new();
-    if payload_len > 0 {
-        // Grow the buffer as bytes actually arrive rather than eagerly
-        // allocating the full declared length (up to 5 MiB). A slow/hostile
-        // server would otherwise pin that memory for the whole read window
-        // before sending a single byte.
-        payload.reserve(payload_len.min(64 * 1024));
-        let mut remaining = payload_len;
-        let mut chunk = [0u8; 32 * 1024];
-        while remaining > 0 {
-            let want = remaining.min(chunk.len());
-            read_step(reader.read_exact(&mut chunk[..want])).await?;
-            payload.extend_from_slice(&chunk[..want]);
-            remaining -= want;
-        }
-    }
-    note_packet_received(opcode, payload_len);
-
-    if protocol == OP_PACKEDPROT {
-        let decompressed =
-            decompress_server_payload(&payload).map_err(|e| unreadable_packet(opcode, e))?;
-        debug!(
-            "Decompressed server packet: opcode=0x{opcode:02X}, {payload_len} -> {} bytes",
-            decompressed.len()
-        );
-        Ok((opcode, decompressed))
-    } else {
-        Ok((opcode, payload))
-    }
-}
-
-/// A packed packet that would not inflate. It was read whole, so the stream is
-/// still in step: eMule drops just that packet (`CServerSocket::PacketReceived`)
-/// and goes on, where ending the session lost the server over one answer.
-#[derive(Debug)]
-pub(super) struct UnreadablePacket {
-    opcode: u8,
-    reason: String,
-}
-
-impl std::fmt::Display for UnreadablePacket {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "server packet 0x{:02X} would not decompress: {}", self.opcode, self.reason)
-    }
-}
-
-impl std::error::Error for UnreadablePacket {}
-
-pub(super) fn unreadable_packet(opcode: u8, e: io::Error) -> io::Error {
-    io::Error::new(io::ErrorKind::InvalidData, UnreadablePacket { opcode, reason: e.to_string() })
-}
-
-fn is_unreadable_packet(e: &io::Error) -> bool {
-    e.get_ref().is_some_and(|inner| inner.is::<UnreadablePacket>())
-}
-
-fn decompress_server_payload(compressed: &[u8]) -> io::Result<Vec<u8>> {
-    use flate2::read::ZlibDecoder;
-    use std::io::Read;
-
-    let mut decoder = ZlibDecoder::new(compressed);
-    let mut decompressed = Vec::new();
-    let mut buf = [0u8; 8192];
-    loop {
-        let n = decoder.read(&mut buf)?;
-        if n == 0 {
-            break;
-        }
-        decompressed.extend_from_slice(&buf[..n]);
-        if decompressed.len() > MAX_UNCOMPRESSED_SERVER_PACKET {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "decompressed server packet exceeds size limit",
-            ));
-        }
-    }
-    Ok(decompressed)
 }

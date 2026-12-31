@@ -281,7 +281,11 @@ browse_under = ["/srv/media"]</code></pre>
     <p>Folders have to be full paths, outside the data folder, and outside system and private folders: no folder on the way to one may be named <code>etc</code>, <code>usr</code>, <code>bin</code>, <code>var</code>, <code>tmp</code>, <code>temp</code>, <code>proc</code>, <code>.ssh</code>, <code>.config</code>, <code>AppData</code> or the like, except the folders leading to the home folder. These are the desktop app&rsquo;s own rules, checked at start, so a folder they refuse stops emberd with its name in the log.</p>
 
     <h3 id="data-folder">Moving the data folder</h3>
-    <p>Stop emberd, move everything in the old folder to the new one, change <code>data_dir</code>, and start emberd. Under systemd this takes the service file from 1.9.5 or later: <code>systemctl cat emberd</code> has to name <code>EMBERD_UNIT_DATA_DIR</code>. If the new folder is on a drive of its own, have systemd wait for it, or Ember starts as someone new whenever the drive is late: <code>sudo systemctl edit emberd</code>, and add <code>[Unit]</code> with <code>RequiresMountsFor=/srv/ember</code> below it.</p>
+    <p>Stop emberd, make the new folder, owned by the user emberd runs as, and move everything in the old one to it. Move, do not copy: while the old folder holds Ember&rsquo;s data, emberd goes on using it. With the <code>.deb</code>:</p>
+    <pre><code>sudo systemctl stop emberd
+sudo install -d -o emberd -g emberd -m 700 /srv/ember
+sudo find /var/lib/emberd/data -mindepth 1 -maxdepth 1 -exec mv -t /srv/ember {} +</code></pre>
+    <p>Then set <code>data_dir</code> to the new folder, and <code>key_file</code> too if it names a file in the old one, and start emberd. Under systemd this takes the service file from 1.9.5 or later: <code>systemctl cat emberd</code> has to name <code>EMBERD_UNIT_DATA_DIR</code>. If the new folder is on a drive of its own, have systemd wait for it, or Ember starts as someone new whenever the drive is late: <code>sudo systemctl edit emberd</code>, and add <code>[Unit]</code> with <code>RequiresMountsFor=/srv/ember</code> below it.</p>
 
     <h3 id="certificate">A certificate emberd can read</h3>
     <p>A certificate&rsquo;s key is usually kept for root alone, and emberd does not run as root. Give it a copy of its own. For one from Let&rsquo;s Encrypt, have certbot make it at each renewal, with this file as <code>/etc/letsencrypt/renewal-hooks/deploy/emberd</code>:</p>

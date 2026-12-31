@@ -47,39 +47,18 @@ fn launcher(app: &AppHandle) -> Result<AutoLaunch, String> {
 
 /// `path` as the first word of the command line the OS entry holds.
 ///
-/// A Windows `Run` value and an XDG `Exec=` line are both parsed as command
-/// lines, so an unquoted `C:\Users\Jane Doe\...` names `C:\Users\Jane`. A
-/// Launch Agent takes an argument array and needs nothing.
+/// A Windows `Run` value is parsed as a command line, so an unquoted
+/// `C:\Users\Jane Doe\...` names `C:\Users\Jane`. An XDG `Exec=` line is one
+/// too, but there `auto-launch` quotes the path itself, and quoted twice it
+/// names a file with quote marks in its name, which starts nothing. A Launch
+/// Agent takes an argument array and needs nothing.
 fn command_path(path: &str) -> String {
     if cfg!(windows) {
         // A Windows path cannot contain `"`.
         format!("\"{path}\"")
-    } else if cfg!(target_os = "linux") {
-        xdg_quoted(path)
     } else {
         path.to_string()
     }
-}
-
-/// Quote an argument for a desktop entry's `Exec` key. Inside the quotes `"`,
-/// `` ` ``, `$` and `\` take a backslash, and the value's own string escaping
-/// then doubles every backslash; `%` is a field code unless doubled.
-fn xdg_quoted(arg: &str) -> String {
-    let mut out = String::with_capacity(arg.len() + 2);
-    out.push('"');
-    for c in arg.chars() {
-        match c {
-            '\\' => out.push_str("\\\\\\\\"),
-            '"' | '`' | '$' => {
-                out.push_str("\\\\");
-                out.push(c);
-            }
-            '%' => out.push_str("%%"),
-            _ => out.push(c),
-        }
-    }
-    out.push('"');
-    out
 }
 
 /// Debug builds and harness nodes must not touch the user's real sign-in
@@ -185,11 +164,12 @@ fn run_value_present(name: &str) -> Result<bool, String> {
 mod tests {
     use super::*;
 
+    #[cfg(target_os = "linux")]
     #[test]
-    fn a_desktop_entry_path_survives_spaces_and_reserved_characters() {
-        assert_eq!(xdg_quoted("/home/jane doe/Ember.AppImage"), "\"/home/jane doe/Ember.AppImage\"");
-        assert_eq!(xdg_quoted("/opt/100%/a$b"), "\"/opt/100%%/a\\\\$b\"");
-        assert_eq!(xdg_quoted("/x\\y\"z"), "\"/x\\\\\\\\y\\\\\"z\"");
+    fn a_desktop_entry_gets_the_path_as_it_is() {
+        for path in ["/usr/bin/ember", "/home/jane doe/Ember.AppImage", "/opt/100%/a$b"] {
+            assert_eq!(command_path(path), path, "auto-launch quotes it");
+        }
     }
 
     #[cfg(windows)]

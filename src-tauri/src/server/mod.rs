@@ -103,17 +103,20 @@ pub fn main() -> i32 {
     }
 }
 
-/// Whether [`prepare`] put the data folder in the environment, where a restart
-/// in place would find it and take it over a config changed since.
-static DATA_DIR_FROM_CONFIG: AtomicBool = AtomicBool::new(false);
+/// What the environment said of the data folder before [`prepare`] put the one
+/// from the config there, where a restart in place would find it and take it
+/// over a config changed since. Unset while it is the environment's own. An
+/// empty one is kept apart from none: the config reads them differently.
+static DATA_DIR_BEFORE: std::sync::OnceLock<Option<std::ffi::OsString>> = std::sync::OnceLock::new();
 
 /// Read the config and point Ember's data folder at the one it names. Before
 /// any thread starts: the data folder is an environment variable.
 fn prepare(config_path: Option<&Path>) -> Result<config::Config, String> {
     let config = config::load(config_path)?;
     if let Some(dir) = &config.data_dir {
-        if std::env::var_os(crate::storage::paths::EMBER_DATA_DIR_ENV).is_none_or(|given| given.is_empty()) {
-            DATA_DIR_FROM_CONFIG.store(true, Ordering::Relaxed);
+        let given = std::env::var_os(crate::storage::paths::EMBER_DATA_DIR_ENV);
+        if given.as_ref().is_none_or(|given| given.is_empty()) {
+            let _ = DATA_DIR_BEFORE.set(given);
         }
         std::env::set_var(crate::storage::paths::EMBER_DATA_DIR_ENV, dir);
     }
@@ -223,9 +226,11 @@ fn restart_in_place() -> i32 {
     };
     let mut command = std::process::Command::new(exe);
     command.args(std::env::args_os().skip(1));
-    if DATA_DIR_FROM_CONFIG.load(Ordering::Relaxed) {
-        command.env_remove(crate::storage::paths::EMBER_DATA_DIR_ENV);
-    }
+    match DATA_DIR_BEFORE.get() {
+        Some(Some(given)) => command.env(crate::storage::paths::EMBER_DATA_DIR_ENV, given),
+        Some(None) => command.env_remove(crate::storage::paths::EMBER_DATA_DIR_ENV),
+        None => &mut command,
+    };
     // Asked to stop while it was stopping to restart.
     if STOP_ASKED.load(Ordering::Acquire) {
         return 0;
@@ -997,11 +1002,23 @@ fn follow_seeded_share(shared: &mut [String], seeded_from: &[String], completed:
 }
 
 fn passwd(config_path: Option<&Path>, stdin: bool) -> i32 {
-    if let Err(e) = prepare(config_path) {
-        eprintln!("emberd: {e}");
-        return 2;
-    }
+    let config = match prepare(config_path) {
+        Ok(config) => config,
+        Err(e) => {
+            eprintln!("emberd: {e}");
+            return 2;
+        }
+    };
     let data_dir = crate::storage::paths::resolve_data_dir();
+    if let Some(other) = &config.other_data {
+        eprintln!(
+            "emberd: the password was not changed. There is data of Ember's in both {} and {}; say which one emberd uses: \
+             sudo -u emberd env EMBER_DATA_DIR=<folder> emberd passwd",
+            data_dir.display(),
+            other.display()
+        );
+        return 1;
+    }
     if let Err(e) = std::fs::create_dir_all(&data_dir) {
         eprintln!("emberd: could not create {}: {e}", data_dir.display());
         return 1;
@@ -1018,7 +1035,8 @@ fn passwd(config_path: Option<&Path>, stdin: bool) -> i32 {
             if me == 0 && owner != 0 {
                 eprintln!(
                     "{} belongs to user {owner}, not root. Run this as that user so emberd can still read \
-                     what it writes: sudo -u '#{owner}' emberd passwd",
+                     what it writes: sudo -u '#{owner}' env EMBER_DATA_DIR='{}' emberd passwd",
+                    data_dir.display(),
                     data_dir.display()
                 );
                 return 1;
