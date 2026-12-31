@@ -411,13 +411,15 @@ eMule users and eD2K servers see your nickname followed by `[https://emberp2p.or
 - **Keyboard Shortcuts** — `?` opens a shortcut cheat sheet, Alt+1–9 then Alt+0 jump to the first ten sidebar pages, and Ctrl+, opens Settings.
 - **Statistics** — Session and all-time transfer totals, a graph of the transfer rates over five minutes or an hour, average and peak speeds, how long Ember has been running, the protocol overhead by kind, and a peer reputation snapshot.
 - **Internationalization** — UI strings via Paraglide (`en`, `es`, `fr`, `pt-BR`, `de`, `zh-CN`, `it`, `ru`, `zh-TW`, `pl`), with a Settings language picker whose **System** option follows the OS locale; see [docs/i18n.md](docs/i18n.md).
-- **GeoIP** — Country identification for connected peers from a bundled MaxMind database.
+- **GeoIP** — Country identification for connected peers from the bundled DB-IP Country Lite database ([IP Geolocation by DB-IP](https://db-ip.com), CC BY 4.0).
 
 ## Getting Started
 
 ### For users
 
 Ember ships for **Windows 10 and Windows 11**, and for **x86-64 Linux** as a `.deb` and an AppImage. No external runtimes are required — no Java, no .NET, no separate browser engine download.
+
+For a server, a NAS or Docker there is **emberd**, Ember without a window, for x86-64 and ARM64 Linux: you use it from a web browser. See [its page](https://www.emberp2p.org/emberd.html).
 
 1. Download the latest release from the [Releases page](https://github.com/untaimed18/Ember-P2P/releases).
 2. Run the installer (`.exe` on Windows). On Linux, install the `.deb` with your package manager, or mark the AppImage executable and run it. Both update themselves in place from inside Ember, using the format you installed. The `.deb` needs glibc 2.35 or newer (Ubuntu 22.04, Debian 12 and later), the AppImage glibc 2.39 or newer (Ubuntu 24.04, Debian 13, Fedora 40 and later); the AppImage also needs FUSE 2 to start at all — `libfuse2t64` on Ubuntu 24.04 and Debian 13 — so on those prefer the `.deb`.
@@ -506,7 +508,7 @@ The production build writes platform packages under `src-tauri/target/release/bu
 | Friend Discovery | Rendezvous server (Axum on Fly.io) |
 | Friend Sessions | Noise IK + Ed25519 proof of possession |
 | Friend Chat Crypto | X25519 ECDH → HKDF → XChaCha20-Poly1305 (E2E) |
-| GeoIP | MaxMind DB (dbip-country-lite) |
+| GeoIP | DB-IP Country Lite (in MaxMind's MMDB format) |
 | AppImage emoji | Noto Color Emoji, bitmap (CBDT) build, SIL Open Font License 1.1 |
 
 ## License

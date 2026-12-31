@@ -368,10 +368,14 @@ function releaseJobs(source) {
  * The write permissions a job may hold, by workflow and job, exactly: every
  * other job reads only. The release write is the signing job's; the website
  * job commits docs/index.html to `main` and asks Pages to rebuild; emberd's
- * image jobs push to the container registry.
+ * image jobs push to the container registry. `attest-emberd` signs GitHub's
+ * record of where emberd's packages come from, and can write nothing else.
  */
 const JOB_WRITE_PERMISSIONS = {
-  ".github/workflows/release.yml": { "sign-publish": ["contents: write"] },
+  ".github/workflows/release.yml": {
+    "sign-publish": ["contents: write"],
+    "attest-emberd": ["attestations: write", "id-token: write"],
+  },
   ".github/workflows/website.yml": { downloads: ["contents: write", "pages: write"] },
   ".github/workflows/emberd-image.yml": { image: ["packages: write"], publish: ["packages: write"] },
 };
@@ -739,6 +743,30 @@ export function verifyWorkflow({ root = scriptRoot } = {}) {
   const attach = signSteps.find((step) => step.includes('gh release upload "$GITHUB_REF_NAME" "${assets[@]}"')) ?? "";
   if (!attach.includes('"$EMBERD_OUT_DIR"')) {
     errors.push("sign-publish must attach emberd's packages to the release");
+  }
+
+  // `id-token: write` lets whatever runs in the job sign in this repository's
+  // name, so nothing runs there but GitHub's own two actions. And it records
+  // what is on the release, once that is made, without holding it up.
+  const attestJob = jobs.get("attest-emberd");
+  if (attestJob === undefined) {
+    errors.push("missing attest-emberd job: emberd's guide tells people to check a download against its record");
+  } else {
+    if (!/^ {4}needs:[ \t]*\[build-emberd, sign-publish\][ \t]*$/m.test(attestJob)) {
+      errors.push("attest-emberd must wait for build-emberd and sign-publish, and record only what a release holds");
+    }
+    const { actions: attestUses, unread } = actionUses(attestJob);
+    const used = attestUses.map(({ action }) => action);
+    if (
+      unread.length ||
+      /(?:^|[\s{,])["']?run["']?\s*:/m.test(attestJob) ||
+      used.join() !== "actions/download-artifact,actions/attest"
+    ) {
+      errors.push("attest-emberd can sign in the repository's name, so it must only download emberd's packages and attest them");
+    }
+    if (declared.includes("attest-emberd")) {
+      errors.push("sign-publish must not wait for attest-emberd: a release is whole without the record");
+    }
   }
 
   // emberd's image can write to the registry, so it is held to what the

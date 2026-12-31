@@ -7,24 +7,14 @@
 # desktop app.
 
 # Where Ember keeps its identity, settings, library and database (EMBER_DATA_DIR).
-# Moving it takes the systemd unit from 1.9.5 or later, as the older one names a
-# folder that wins over this: stop emberd, move everything in the folder to the
-# new one, change this, and start emberd. For a folder on a drive of its own, add
-# RequiresMountsFor= to the unit too (systemctl edit emberd, under [Unit]), or
-# Ember starts as someone new when the drive is late. The Docker image reads no
-# file and uses /data.
+# The systemd unit sets the same folder; it is here too so that `emberd passwd`,
+# run as the emberd user, finds it. The Docker image reads no file and uses /data.
 data_dir = "/var/lib/emberd/data"
 
 # The file Ember's identity and keys are sealed with (EMBERD_KEY_FILE). Made on
 # first start, readable by emberd alone. Keep it with the data folder in
 # backups: without it, that folder cannot be read.
 # key_file = "/var/lib/emberd/data/emberd-secret.key"
-
-# Whether to look for a new version (EMBERD_CHECK_FOR_UPDATES): emberd asks GitHub
-# soon after it starts and then once a day, says so in its log and on the page,
-# and installs nothing. Sharing every Ember release, off unless you turn it on
-# in Settings, asks every hour, whatever this says.
-# check_for_updates = true
 
 [web]
 # Where the web interface listens (EMBERD_LISTEN). The default,
@@ -62,11 +52,6 @@ data_dir = "/var/lib/emberd/data"
 # them (EMBERD_BROWSE_UNDER, separated by ":"). Without any, the web interface
 # shares only what `shared` names.
 # browse_under = ["/srv/media"]
-
-# Whether the web interface may delete files in the Library that are outside
-# the download folder (EMBERD_ALLOW_DELETE). A server has no trash, so what it
-# deletes is gone. Files in the download folder can always be deleted.
-# allow_delete = false
 
 # Ember keeps out of system and private folders: no folder on a path above may
 # be named etc, usr, var, tmp, temp, .ssh, .config or the like, except the

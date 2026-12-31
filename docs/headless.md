@@ -42,11 +42,19 @@ Each release carries `emberd_<version>_amd64.deb` and `_arm64.deb`,
 Debian 12, and anything newer) and the system's CA certificates, and no other
 library.
 
+They carry no signature of Ember's own: the updater's key is for what the
+desktop app installs by itself. The list shows that a download arrived whole,
+not who made it. `release.yml`'s `attest-emberd` has GitHub sign a record of
+where each was built, which `gh attestation verify FILE --repo
+untaimed18/Ember-P2P` checks. Below, put the version you downloaded in place of
+`VERSION`.
+
 ### With the .deb (Debian, Ubuntu)
 
 ```sh
-sudo apt install ./emberd_*_amd64.deb
+sudo apt install ./emberd_VERSION_amd64.deb
 sudo nano /etc/emberd/emberd.toml       # the folders, and where it listens
+sudo install -d -o emberd -g emberd /srv/emberd/downloads   # the download folder, if you named one
 sudo systemctl enable --now emberd
 journalctl -u emberd                    # the setup code for the first visit
 ```
@@ -63,10 +71,13 @@ Unpack the tarball to `/opt/emberd`, so that `/opt/emberd/emberd` sits beside
 `web/` and `resources/`. Then:
 
 ```sh
-sudo useradd --system --home-dir /var/lib/emberd --shell /usr/sbin/nologin emberd
+sudo useradd --system --user-group --home-dir /var/lib/emberd --shell /usr/sbin/nologin emberd
 sudo ln -s /opt/emberd/emberd /usr/local/bin/emberd
 sudo install -Dm644 /opt/emberd/emberd.service /etc/systemd/system/emberd.service
 sudo install -Dm644 /opt/emberd/emberd.toml /etc/emberd/emberd.toml
+sudo nano /etc/emberd/emberd.toml       # the folders, and where it listens
+sudo install -d -o emberd -g emberd /srv/emberd/downloads   # the download folder, if you named one
+sudo systemctl daemon-reload
 sudo systemctl enable --now emberd
 journalctl -u emberd
 ```
@@ -90,7 +101,10 @@ The image is for x86-64 and ARM64 alike, tagged with each version, its
 volume that the next `docker run` does not reuse, so the password, partial
 downloads and approved folders seem to vanish after an update. Downloads mounted
 from the host must be writable by uid 1000 (`sudo chown -R 1000:1000
-/srv/downloads`), or run the container as the folder's owner with `--user`.
+/srv/downloads`), or run the container as the folder's owner with `--user`. The
+data volume then has to belong to that user too: once, with the container
+stopped, `docker run --rm --user 0 --volumes-from emberd --entrypoint chown
+ghcr.io/untaimed18/emberd -R 1001:1001 /data`. `PUID` and `PGID` do nothing.
 `--stop-timeout 60` gives Ember time to save on `docker stop`, where Docker's
 default ten seconds can cut it off; in Compose that is `stop_grace_period: 60s`.
 The two `--log-opt` keep Docker's own copy of the log to 30 MB, where it would
@@ -124,6 +138,10 @@ from a pipe):
 sudo systemctl stop emberd
 sudo -u emberd emberd passwd
 sudo systemctl start emberd
+# in Docker, with the container's own --user if it has one:
+docker stop emberd
+docker run --rm -it --volumes-from emberd ghcr.io/untaimed18/emberd passwd
+docker start emberd
 ```
 
 ### From a shell
@@ -190,8 +208,10 @@ published at all.
 ## Configuration
 
 Every key is optional. An environment variable wins over the file, so a
-container needs no file at all. `packaging/emberd/emberd.toml` is the same
-list with comments.
+container needs no file at all. `packaging/emberd/emberd.toml` has the main ones
+with comments. It stays as it was in 1.9.2, byte for byte, with newer keys in the
+table alone: a package that changes it has every update ask whoever edited
+theirs which one to keep, one key away from losing it. A test holds it to that.
 
 | Key | Variable | Default |
 |---|---|---|
@@ -435,9 +455,10 @@ do.
   started, during a restart in place too. Under `nohup` SIGHUP stays ignored.
 - **A renewed certificate is taken up within the hour.** `emberd` looks at when
   the two files were written; a pair it cannot use leaves the old one in use,
-  with a warning. In Docker mount the folder rather than the two files, or the
-  container goes on seeing the old ones; for Let's Encrypt that is all of
-  `/etc/letsencrypt`, as `live/` holds links into `archive/`.
+  with a warning. `emberd` has to be able to read them, which Let's Encrypt's own
+  are not made for: `emberd.html` has the certbot hook that copies them for it.
+  In Docker mount the folder of the copies rather than the two files, or the
+  container goes on seeing the old ones.
 - **A chosen network interface that comes back as another device,** as some
   VPNs do to reconnect, takes a restart, which `emberd` does by itself once the
   interface has been back for half a minute, at most every ten minutes, and not
@@ -540,6 +561,8 @@ the desktop app, from opening the same data.
   download's file, deletes it outright, and the confirmation says so, as
   nothing on a server empties a trash.
 - Keeping the computer awake, and *When downloads finish*.
+- Separate folders for finished and unfinished files: both stay in the download
+  folder.
 - *Open file*, *Show in folder*, *Open log folder* and the external player:
   *Save to this device* (for the Library, finished downloads, followed
   feeds' files, friends' attachments and files received in rooms), the
@@ -580,6 +603,9 @@ the desktop app, from opening the same data.
   them with the updater key and `emberd` stays out of `latest.json`: the
   desktop updater never offers it. The release policy and its tests hold all
   of that, and `add-linux-platforms.mjs` refuses an `emberd` package outright.
+- **GitHub signs where the packages come from.** `attest-emberd` runs once the
+  draft is made, in a job that can do nothing else, since its token signs in the
+  repository's name. The release does not wait for it.
 - **The Docker image is pushed when the release is published,** by
   `emberd-image.yml`: made from the release's own tarballs, checked against
   their SHA-256, on an x86-64 and an ARM64 runner, and joined into one image on

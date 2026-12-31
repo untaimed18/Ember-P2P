@@ -1,0 +1,12 @@
+emberd is part of Ember, Copyright the Ember contributors, licensed under the
+GNU General Public License, version 3: see LICENSE beside this file, or
+/usr/share/doc/emberd/copyright in the Debian package. Its source is at
+https://github.com/untaimed18/Ember-P2P
+
+It carries the DB-IP Country Lite database (resources/dbip-country-lite.mmdb),
+which tells the country of an address:
+
+  IP Geolocation by DB-IP (https://db-ip.com)
+
+licensed under the Creative Commons Attribution 4.0 International License
+(https://creativecommons.org/licenses/by/4.0/).

@@ -690,3 +690,35 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           MANIFEST: ${{ steps.manifest.outputs.manifest }}
         run: gh release upload "$GITHUB_REF_NAME" "$MANIFEST" "$MANIFEST.sig" --clobber
+
+  # GitHub's signed record that emberd's packages were built here, from this
+  # commit, which `gh attestation verify` checks a download against: they carry
+  # no signature of their own, and the SHA-256 list comes from the same place
+  # they do. In a job of its own: signing for this repository takes a token
+  # that no build script, and nothing beside the release key, should be able to
+  # ask for. Nothing runs here but GitHub's two actions. After the draft is
+  # made, so a release that failed leaves no record, and nothing waits for it:
+  # if it fails, the release is whole without it, and it can be run again.
+  attest-emberd:
+    name: Record where emberd's packages come from
+    needs: [build-emberd, sign-publish]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      attestations: write
+      contents: read
+      id-token: write
+    steps:
+      - name: Download emberd's packages
+        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
+        with:
+          pattern: emberd-linux-*
+          merge-multiple: true
+          path: emberd-out
+
+      - name: Record them
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-path: |
+            emberd-out/*.tar.gz
+            emberd-out/*.deb

@@ -37,7 +37,7 @@ fi
 
 echo "== $tarball"
 tar -tzvf "$tarball" > "$work/tar.txt"
-for f in emberd web/index.html resources/dbip-country-lite.mmdb emberd.toml emberd.service LICENSE; do
+for f in emberd web/index.html resources/dbip-country-lite.mmdb emberd.toml emberd.service LICENSE NOTICE; do
   check "has $f" "grep -q ' $name/$f\$' '$work/tar.txt'"
 done
 check "emberd is executable" "grep -qE '^-rwxr-xr-x .* $name/emberd\$' '$work/tar.txt'"
@@ -52,7 +52,8 @@ fi
 echo "== $deb"
 dpkg-deb --contents "$deb" > "$work/contents.txt"
 for f in ./opt/emberd/emberd ./opt/emberd/web/index.html ./opt/emberd/resources/dbip-country-lite.mmdb \
-         ./usr/lib/systemd/system/emberd.service ./etc/emberd/emberd.toml ./usr/share/doc/emberd/copyright; do
+         ./usr/lib/systemd/system/emberd.service ./etc/emberd/emberd.toml ./usr/share/doc/emberd/copyright \
+         ./usr/share/doc/emberd/NOTICE; do
   check "has $f" "grep -q ' $f\$' '$work/contents.txt'"
 done
 check "links /usr/bin/emberd to /opt/emberd/emberd" "grep -q ' ./usr/bin/emberd -> /opt/emberd/emberd\$' '$work/contents.txt'"

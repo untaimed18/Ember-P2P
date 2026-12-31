@@ -503,6 +503,18 @@ mod tests {
         assert!(resolve(shipped, None, &with_env(&[])).is_ok());
     }
 
+    /// Unchanged since 1.9.2, comments included. When it changes, every update
+    /// asks whoever edited theirs which one to keep, one key away from losing
+    /// their folders and address, and an update with nobody there to answer
+    /// stops halfway. New keys are explained in the guide's table instead; a
+    /// change worth that question goes in the release notes, and here.
+    #[test]
+    fn the_shipped_config_file_has_no_update_ask_which_to_keep() {
+        use sha2::Digest;
+        let shipped = include_str!("../../../packaging/emberd/emberd.toml").replace("\r\n", "\n");
+        assert_eq!(hex::encode(sha2::Sha256::digest(shipped.as_bytes())), "f162b79c20ad0bd857f22ce206e874dcb63d7bb3c54862fbea574ae78eaf6a2f");
+    }
+
     #[test]
     fn unknown_keys_and_half_a_tls_pair_are_refused() {
         assert!(toml::from_str::<FileConfig>("listen = \"x\"").is_err(), "listen belongs under [web]");

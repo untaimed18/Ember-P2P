@@ -60,6 +60,9 @@
       <a href="#first-visit" class="toc-link">The first visit</a>
       <a href="#configuration" class="toc-link">The config file</a>
       <a href="#folders" class="toc-link toc-child">Folders</a>
+      <a href="#data-folder" class="toc-link toc-child">Moving the data folder</a>
+      <a href="#certificate" class="toc-link toc-child">A certificate emberd can read</a>
+      <a href="#media-server" class="toc-link toc-child">A media server</a>
       <a href="#remote" class="toc-link">Using it from another computer</a>
       <a href="#ports" class="toc-link">Ports and High ID</a>
     </div>
@@ -105,7 +108,7 @@
 
     <h3 id="what-you-get">What you get</h3>
     <ul>
-      <li><strong>Everything the desktop app does,</strong> except what needs a window: search and the spam filter, downloads and uploads, the Library and hashing, friends and chat, channels and private messages, feeds, the IP filter, statistics, the Connection Doctor and <em>Connect through</em>.</li>
+      <li><strong>Everything the desktop app does,</strong> except what needs a window and <a href="#differences">a few things listed below</a>: search and the spam filter, downloads and uploads, the Library and hashing, friends and chat, channels and private messages, feeds, the IP filter, statistics, the Connection Doctor and <em>Connect through</em>.</li>
       <li><strong>The desktop app&rsquo;s own pages, in your browser,</strong> behind a password. Controls that mean nothing on a server are hidden; the few that need another form have one (see <a href="#differences">What works differently</a>).</li>
       <li><strong>Files come to the computer you are browsing from:</strong> <em>Save to this device</em> downloads a finished file through the browser, and audio and video play in the page.</li>
       <li><strong>A command line,</strong> <a href="#ctl"><code>emberd ctl</code></a>, for downloads and searches from a shell or a script.</li>
@@ -119,15 +122,18 @@
       <li><strong>A modern browser</strong> on whatever you use it from.</li>
     </ul>
     <p>Every release carries emberd beside the desktop app on the <a href="https://github.com/untaimed18/Ember-P2P/releases/latest" target="_blank" rel="noopener">Releases page</a>: <code>emberd_&lt;version&gt;_amd64.deb</code> and <code>_arm64.deb</code>, <code>emberd-&lt;version&gt;-linux-x86_64.tar.gz</code> and <code>-aarch64.tar.gz</code>, and <code>emberd-&lt;version&gt;-SHA256SUMS</code> to check them against. The Docker image is <code>ghcr.io/untaimed18/emberd</code>.</p>
+    <p id="origin">Unlike the desktop installers, these packages carry no signature of Ember&rsquo;s own. The list of checksums shows that a download arrived whole, not who made it, as it comes from the same place. For that, GitHub keeps a signed record of where each package was built, from 1.9.5 on. With a current version of <a href="https://cli.github.com/" target="_blank" rel="noopener">GitHub&rsquo;s command line</a>, signed in (<code>gh auth login</code>), check a download against it:</p>
+    <pre><code>gh attestation verify emberd_VERSION_amd64.deb --repo untaimed18/Ember-P2P</code></pre>
   </section>
 
   <hr>
 
   <section id="install-deb">
     <h2>Debian &amp; Ubuntu (.deb)</h2>
-    <p>Download the <code>.deb</code> for your machine, <code>amd64</code> for x86-64 or <code>arm64</code> for ARM, from the <a href="https://github.com/untaimed18/Ember-P2P/releases/latest" target="_blank" rel="noopener">latest release</a>, then:</p>
-    <pre><code>sudo apt install ./emberd_*_amd64.deb
+    <p>Download the <code>.deb</code> for your machine, <code>amd64</code> for x86-64 or <code>arm64</code> for ARM, from the <a href="https://github.com/untaimed18/Ember-P2P/releases/latest" target="_blank" rel="noopener">latest release</a>, then, with the version you downloaded in place of <code>VERSION</code>:</p>
+    <pre><code>sudo apt install ./emberd_VERSION_amd64.deb
 sudo nano /etc/emberd/emberd.toml       # the folders, and where it listens
+sudo install -d -o emberd -g emberd /srv/emberd/downloads   # the download folder, if you named one
 sudo systemctl enable --now emberd
 journalctl -u emberd                    # the setup code for the first visit</code></pre>
     <p>The package installs emberd in <code>/opt/emberd</code> with <code>emberd</code> on your path, makes an <code>emberd</code> user and its systemd service, and does <em>not</em> start the service, so you can set your folders in <a href="#configuration"><code>/etc/emberd/emberd.toml</code></a> before Ember joins any network. Ember keeps its data in <code>/var/lib/emberd/data</code>; unless the config names a download folder, downloads go to <code>/var/lib/emberd/Downloads/Ember</code>.</p>
@@ -138,14 +144,15 @@ journalctl -u emberd                    # the setup code for the first visit</co
 
   <section id="install-tarball">
     <h2>Any Linux (tarball)</h2>
-    <p>Download the tarball for your machine, <code>x86_64</code> or <code>aarch64</code>, and unpack it to <code>/opt/emberd</code>, so that <code>/opt/emberd/emberd</code> sits beside its <code>web/</code> and <code>resources/</code> folders. Then set up the user and the service, and set your folders before the first start:</p>
+    <p>Download the tarball for your machine, <code>x86_64</code> or <code>aarch64</code>, and unpack it to <code>/opt/emberd</code>, so that <code>/opt/emberd/emberd</code> sits beside its <code>web/</code> and <code>resources/</code> folders. Then set up the user and the service, and set your folders before the first start. Put the version you downloaded in place of <code>VERSION</code>:</p>
     <pre><code>sudo mkdir -p /opt/emberd
-sudo tar -xzf emberd-*-linux-$(uname -m).tar.gz -C /opt/emberd --strip-components=1
-sudo useradd --system --home-dir /var/lib/emberd --shell /usr/sbin/nologin emberd
+sudo tar -xzf emberd-VERSION-linux-$(uname -m).tar.gz -C /opt/emberd --strip-components=1
+sudo useradd --system --user-group --home-dir /var/lib/emberd --shell /usr/sbin/nologin emberd
 sudo ln -s /opt/emberd/emberd /usr/local/bin/emberd
 sudo install -Dm644 /opt/emberd/emberd.service /etc/systemd/system/emberd.service
 sudo install -Dm644 /opt/emberd/emberd.toml /etc/emberd/emberd.toml
 sudo nano /etc/emberd/emberd.toml       # the folders, and where it listens
+sudo install -d -o emberd -g emberd /srv/emberd/downloads   # the download folder, if you named one
 sudo systemctl daemon-reload
 sudo systemctl enable --now emberd
 journalctl -u emberd</code></pre>
@@ -163,6 +170,10 @@ journalctl -u emberd</code></pre>
   ghcr.io/untaimed18/emberd
 docker logs emberd                      # the setup code for the first visit</code></pre>
     <p>The image runs on x86-64 and ARM64 alike and is tagged with each version, its <code>major.minor</code>, and <code>latest</code>. Ember&rsquo;s data lives in the <code>/data</code> volume and downloads go to <code>/downloads</code>. The container runs as user ID 1000, so a folder you mount for downloads has to be writable by that ID (<code>sudo chown -R 1000:1000 /srv/downloads</code>), or run the container as the folder&rsquo;s owner with <code>--user</code>.</p>
+    <p>With <code>--user</code>, the data volume has to belong to that user too, or emberd cannot start. Give it to them once, with the container stopped; for <code>--user 1001:1001</code>:</p>
+    <pre><code>docker run --rm --user 0 --volumes-from emberd --entrypoint chown \
+  ghcr.io/untaimed18/emberd -R 1001:1001 /data</code></pre>
+    <p><code>PUID</code> and <code>PGID</code>, which some other images use for this, do nothing here.</p>
     <p>Always mount both. Without <code>-v</code>, Docker gives each a nameless volume that the next <code>docker run</code> does not reuse, so after an update the password, partial downloads and approved folders seem to have vanished. <code>--stop-timeout 60</code> (in Compose, <code>stop_grace_period: 60s</code>) gives Ember time to save when the container stops; Docker&rsquo;s default of ten seconds can cut it off. The <code>--log-opt</code> settings keep Docker&rsquo;s copy of the log from growing without end. If you set <code>EMBERD_LISTEN</code>, give it an address as well as the port, such as <code>0.0.0.0:8080</code>: a bare port listens only inside the container.</p>
     <p>To share a folder, mount it and name it: <code>-v /srv/music:/shared/music:ro -e EMBERD_SHARED_DIRS=/shared/music</code>. Every setting in the config file has an environment variable (see <a href="#configuration">The config file</a>), so a container needs no file at all. With Docker Compose:</p>
     <pre><code>services:
@@ -218,6 +229,10 @@ and enter this setup code to choose one: 2BLD-WZ8J</code></pre>
     <pre><code>sudo systemctl stop emberd
 sudo -u emberd emberd passwd
 sudo systemctl start emberd</code></pre>
+    <p>In Docker, with the same <code>--user</code> in the second line if you run emberd with one:</p>
+    <pre><code>docker stop emberd
+docker run --rm -it --volumes-from emberd ghcr.io/untaimed18/emberd passwd
+docker start emberd</code></pre>
   </section>
 
   <hr>
@@ -245,7 +260,7 @@ browse_under = ["/srv/media"]</code></pre>
         <tr><td><code>key_file</code><br><code>EMBERD_KEY_FILE</code></td><td>The file Ember&rsquo;s identity and keys are sealed with; made on first start, in the data folder unless set</td></tr>
         <tr><td><code>check_for_updates</code><br><code>EMBERD_CHECK_FOR_UPDATES</code></td><td>Whether emberd asks GitHub, soon after it starts and then once a day, for a new version, to say so in its log and on the page; <code>true</code> unless set. It installs nothing. Sharing every Ember release, if you turn it on, asks every hour whatever this says</td></tr>
         <tr><td><code>web.listen</code><br><code>EMBERD_LISTEN</code></td><td>Where the web interface listens; <code>127.0.0.1:4711</code>, reachable only from the device emberd runs on, unless set</td></tr>
-        <tr><td><code>web.tls_cert</code><br><code>EMBERD_TLS_CERT</code></td><td>A certificate, as a PEM file, to serve HTTPS; set with <code>tls_key</code>. A renewed one is used within the hour; in Docker, mount its folder rather than the file (for Let&rsquo;s Encrypt, all of <code>/etc/letsencrypt</code>), or the container keeps seeing the old one</td></tr>
+        <tr><td><code>web.tls_cert</code><br><code>EMBERD_TLS_CERT</code></td><td>A certificate, as a PEM file, to serve HTTPS; set with <code>tls_key</code>. emberd has to be able to read both, which <a href="#certificate">takes a copy</a> for most certificates. A renewed one is used within the hour</td></tr>
         <tr><td><code>web.tls_key</code><br><code>EMBERD_TLS_KEY</code></td><td>The certificate&rsquo;s private key, as a PEM file</td></tr>
         <tr><td><code>web.hosts</code><br><code>EMBERD_HOSTS</code></td><td>The only public names the web interface answers to, separated by commas in the variable; unless set, emberd <a href="#names">learns them</a> from your sign-ins</td></tr>
         <tr><td><code>folders.download</code><br><code>EMBERD_DOWNLOAD_DIR</code></td><td>Where downloads are saved</td></tr>
@@ -264,6 +279,21 @@ browse_under = ["/srv/media"]</code></pre>
       <li><strong><code>browse_under</code></strong> names the folders the web interface may look inside. From there you can share more folders and unshare them again, add a channel library, and import from an eMule or aMule folder. Nothing outside them can be reached from the browser, whatever a page sends. Without <code>browse_under</code>, the web interface shares only what <code>shared</code> names.</li>
     </ul>
     <p>Folders have to be full paths, outside the data folder, and outside system and private folders: no folder on the way to one may be named <code>etc</code>, <code>usr</code>, <code>bin</code>, <code>var</code>, <code>tmp</code>, <code>temp</code>, <code>proc</code>, <code>.ssh</code>, <code>.config</code>, <code>AppData</code> or the like, except the folders leading to the home folder. These are the desktop app&rsquo;s own rules, checked at start, so a folder they refuse stops emberd with its name in the log.</p>
+
+    <h3 id="data-folder">Moving the data folder</h3>
+    <p>Stop emberd, move everything in the old folder to the new one, change <code>data_dir</code>, and start emberd. Under systemd this takes the service file from 1.9.5 or later: <code>systemctl cat emberd</code> has to name <code>EMBERD_UNIT_DATA_DIR</code>. If the new folder is on a drive of its own, have systemd wait for it, or Ember starts as someone new whenever the drive is late: <code>sudo systemctl edit emberd</code>, and add <code>[Unit]</code> with <code>RequiresMountsFor=/srv/ember</code> below it.</p>
+
+    <h3 id="certificate">A certificate emberd can read</h3>
+    <p>A certificate&rsquo;s key is usually kept for root alone, and emberd does not run as root. Give it a copy of its own. For one from Let&rsquo;s Encrypt, have certbot make it at each renewal, with this file as <code>/etc/letsencrypt/renewal-hooks/deploy/emberd</code>:</p>
+    <pre><code>#!/bin/sh
+set -e
+install -d -m750 -g emberd /etc/emberd/tls
+install -m640 -g emberd "$RENEWED_LINEAGE/fullchain.pem" /etc/emberd/tls/cert.pem
+install -m640 -g emberd "$RENEWED_LINEAGE/privkey.pem" /etc/emberd/tls/key.pem</code></pre>
+    <p>Make it executable, run it once by hand for the certificate you have, and name the two copies in <code>tls_cert</code> and <code>tls_key</code>:</p>
+    <pre><code>sudo chmod +x /etc/letsencrypt/renewal-hooks/deploy/emberd
+sudo RENEWED_LINEAGE=/etc/letsencrypt/live/ember.example.com /etc/letsencrypt/renewal-hooks/deploy/emberd</code></pre>
+    <p>For Docker, write <code>-g 1000</code> in place of <code>-g emberd</code> (or the group in your <code>--user</code>) and mount the folder, not the two files, as a container goes on seeing the old ones otherwise: <code>-v /etc/emberd/tls:/tls:ro -e EMBERD_TLS_CERT=/tls/cert.pem -e EMBERD_TLS_KEY=/tls/key.pem</code>. If other certificates are renewed on that machine too, have the script stop unless <code>$RENEWED_LINEAGE</code> is emberd&rsquo;s.</p>
 
     <h3 id="media-server">Letting a media server read your downloads</h3>
     <p>Give the download folder a group of its own, and let both emberd and the media server use it. Do not add the media server to the <code>emberd</code> group: its members can control emberd.</p>
@@ -332,14 +362,14 @@ LimitRequestBody 0</code></pre>
         <tr><td>4711</td><td>TCP</td><td>The web interface, for you alone: never forward it from the internet</td></tr>
       </tbody>
     </table>
-    <p>Forward 4662 TCP, 4672 UDP and 4662 UDP on your router to the server, or turn on UPnP in Settings &gt; Network. In Docker, publish them as in <a href="#install-docker">the example</a>; UPnP usually cannot find the router from inside Docker&rsquo;s default bridge network, so forward them by hand there. If you change the ports in Settings &gt; Network, change them on the router and in Docker&rsquo;s <code>-p</code> options too. The <a href="guide.html#connection-doctor">connection doctor</a> at the top of Settings &gt; Network says what is in the way.</p>
+    <p>Forward 4662 TCP, 4672 UDP and 4662 UDP on your router to the server, or leave it to UPnP, which is on unless you turn it off in Settings &gt; Network. In Docker, publish them as in <a href="#install-docker">the example</a>; UPnP usually cannot find the router from inside Docker&rsquo;s default bridge network, so forward them by hand there. If you change the ports in Settings &gt; Network, change them on the router and in Docker&rsquo;s <code>-p</code> options too. The <a href="guide.html#connection-doctor">connection doctor</a> at the top of Settings &gt; Network says what is in the way.</p>
   </section>
 
   <hr>
 
   <section id="web-interface">
     <h2>The web interface</h2>
-    <p>The pages are the desktop app&rsquo;s, so the <a href="guide.html">Ember Guide</a> covers everything on them: search, transfers, the Library, friends, channels, feeds and Settings. A sign-in lasts 30 days in that browser. Settings &gt; <em>This server</em> signs a browser out and clears its searches and open chats from it, or changes the password, which signs out every other browser. Making or restoring a backup asks for the password again.</p>
+    <p>The pages are the desktop app&rsquo;s, so the <a href="guide.html">Ember Guide</a> covers everything on them: search, transfers, the Library, friends, channels, feeds and Settings. A sign-in lasts until that browser has not used it for 30 days. Settings &gt; <em>This server</em> signs a browser out and clears its searches and open chats from it, or changes the password, which signs out every other browser. Making or restoring a backup asks for the password again.</p>
 
     <h3 id="differences">What works differently</h3>
     <ul>
@@ -349,7 +379,7 @@ LimitRequestBody 0</code></pre>
       <li><strong>Deleting files</strong> deletes them outright, and says so first, since nothing on a server ever empties a trash. For that reason it deletes only files in the download folder, unless the config sets <code>allow_delete</code>.</li>
       <li><strong>Notifications</strong> show in the browser while the page is open, once allowed in Settings.</li>
       <li><strong>Links.</strong> Paste <code>ed2k://</code> links into the page, or add them with <a href="#ctl"><code>emberd ctl add</code></a>.</li>
-      <li><strong>Not on a server:</strong> the tray, starting at login (the service or Docker&rsquo;s restart policy does that), the popped-out chat window, watching the clipboard, keeping the computer awake, <em>When downloads finish</em>, and dragging files onto the Library.</li>
+      <li><strong>Not on a server:</strong> the tray, starting at login (the service or Docker&rsquo;s restart policy does that), the popped-out chat window, watching the clipboard, keeping the computer awake, <em>When downloads finish</em>, dragging files onto the Library, and separate folders for finished and unfinished files: both stay in the download folder.</li>
     </ul>
     <p><strong>Share every file of each new release</strong>, in Settings &gt; About, works as on the desktop: emberd checks for a new Ember release every hour and shares its installers, collection and notes once each checks out against the release signature, helping others get Ember when GitHub is out of reach.</p>
   </section>
@@ -398,6 +428,10 @@ sudo -u emberd emberd ctl pause all</code></pre>
         <span style="color: var(--text-secondary)">In the desktop app, Settings &gt; Backup &amp; import. Choose a passphrase and create the <code>.emberbackup</code> file.</span>
       </li>
       <li>
+        <strong>Bring your unfinished downloads, if you want them</strong><br>
+        <span style="color: var(--text-secondary)">They are not in the backup. With Ember closed on the desktop, copy everything in the <code>Temp</code> folder your unfinished files are in (Settings &gt; Transfers says where) into the <code>Temp</code> folder of emberd&rsquo;s download folder, and give it to emberd: <code>sudo chown -R emberd:emberd /srv/emberd/downloads/Temp</code>, or <code>1000:1000</code> for Docker. Do it while emberd is running, and do not restart emberd before the next step asks you to: at each start it deletes unfinished files it does not know, and without them those downloads start from nothing. Keep the originals until you have seen them carry on.</span>
+      </li>
+      <li>
         <strong>Restore it on emberd</strong><br>
         <span style="color: var(--text-secondary)">In emberd&rsquo;s Settings &gt; Backup &amp; import, send the file from the computer you are browsing from, enter the passphrase, and restart emberd when it asks. The page reconnects once it is back.</span>
       </li>
@@ -406,7 +440,7 @@ sudo -u emberd emberd ctl pause all</code></pre>
         <span style="color: var(--text-secondary)">From then on, use that identity on emberd only, and keep the desktop app closed or give it a fresh profile.</span>
       </li>
     </ol>
-    <p>The files you share and part-finished downloads are not in a backup: copy them to the server and name their folders in <a href="#folders">the config</a>. From eMule or aMule, Settings &gt; Backup &amp; import brings over their shared folders, hashes, credits, identity, unfinished downloads and servers, as on the desktop, within the folders the config allows.</p>
+    <p>The files you share are not in a backup either: copy them to the server and name their folders in <a href="#folders">the config</a>. From eMule or aMule, Settings &gt; Backup &amp; import brings over their shared folders, hashes, credits, identity, unfinished downloads and servers, as on the desktop, within the folders the config allows.</p>
   </section>
 
   <hr>
@@ -414,11 +448,15 @@ sudo -u emberd emberd ctl pause all</code></pre>
   <section id="updating">
     <h2>Updating</h2>
     <p>emberd does not update itself: update it the way you installed it. It looks for a new version once a day and says so in its log and on the page; <code>check_for_updates = false</code> in <a href="#configuration">the config</a> turns that off. Each release carries a new emberd beside the desktop app, and the <a href="index.html#releases">release notes</a> cover both.</p>
+    <p>If your setup matters to you, <a href="#backups">back it up</a> first: an older emberd cannot always open the data of a newer one. Put the new version in place of <code>VERSION</code>:</p>
     <ul>
-      <li><strong>.deb:</strong> install the new package over the old one with <code>sudo apt install ./emberd_*_amd64.deb</code>. A running emberd is restarted.</li>
-      <li><strong>Tarball:</strong> unpack the new one over <code>/opt/emberd</code>, then <code>sudo install -Dm644 /opt/emberd/emberd.service /etc/systemd/system/emberd.service</code>, <code>sudo systemctl daemon-reload</code> and <code>sudo systemctl restart emberd</code>. Keep changes of your own to the service in <code>sudo systemctl edit emberd</code>, which an update leaves alone.</li>
-      <li><strong>Docker:</strong> <code>docker pull ghcr.io/untaimed18/emberd</code>, then remove and re-create the container with the same command (with Compose, <code>docker compose pull &amp;&amp; docker compose up -d</code>). Your data stays in its volume.</li>
+      <li><strong>.deb:</strong> install the new package over the old one with <code>sudo apt install ./emberd_VERSION_amd64.deb</code>. A running emberd is restarted. Should it ever ask which <code>emberd.toml</code> to keep, press Enter to keep yours: <code>Y</code> replaces it, your folders and address with it, and leaves yours as <code>emberd.toml.dpkg-old</code>.</li>
+      <li><strong>Tarball:</strong> unpack the new one, <code>emberd-VERSION-linux-&hellip;</code>, over <code>/opt/emberd</code>, then <code>sudo install -b -Dm644 /opt/emberd/emberd.service /etc/systemd/system/emberd.service</code>, which leaves the old one beside it as <code>emberd.service~</code>, <code>sudo systemctl daemon-reload</code> and <code>sudo systemctl restart emberd</code>. Keep changes of your own to the service in <code>sudo systemctl edit emberd</code>, which an update leaves alone.</li>
+      <li><strong>Docker:</strong> <code>docker pull ghcr.io/untaimed18/emberd</code>, then remove and re-create the container with the same command (with Compose, <code>docker compose pull &amp;&amp; docker compose up -d</code>). Your data stays in its volume. If you never mounted <code>/downloads</code>, copy it out first, as below: removing the container leaves it behind in a nameless volume.</li>
     </ul>
+    <pre><code>docker stop emberd
+docker cp emberd:/downloads ./downloads
+sudo chown -R 1000:1000 ./downloads     # then create the container with -v "$PWD/downloads:/downloads"</code></pre>
     <p>Ember saves everything and stops cleanly whenever the service or container stops, so an update loses nothing.</p>
   </section>
 
@@ -427,7 +465,16 @@ sudo -u emberd emberd ctl pause all</code></pre>
   <section id="backups">
     <h2>Backups</h2>
     <p>Settings &gt; Backup &amp; import makes a backup encrypted with a passphrase you choose, and your browser saves it to the computer you are browsing from. It holds your identity, credits, friends and settings, as on the desktop, and restores on emberd or on a desktop Ember. A lost passphrase cannot be recovered.</p>
-    <p>To back up the server itself instead, keep a copy of the data folder (<code>/var/lib/emberd/data</code>, or the <code>/data</code> volume) <em>together with</em> its key file, <code>emberd-secret.key</code> in that folder unless <code>key_file</code> moved it. The key file seals Ember&rsquo;s identity and keys at rest; without it, the data folder cannot be read.</p>
+    <p>To back up the server itself instead, keep a copy of the data folder (<code>/var/lib/emberd/data</code>, or the <code>/data</code> volume) <em>together with</em> its key file, <code>emberd-secret.key</code> in that folder unless <code>key_file</code> moved it. The key file seals Ember&rsquo;s identity and keys at rest; without it, the data folder cannot be read. Stop emberd while you copy, or the copy may not fit together:</p>
+    <pre><code>sudo systemctl stop emberd
+sudo sh -c 'umask 077; tar -C /var/lib/emberd -czf /root/emberd-data.tar.gz data'
+sudo systemctl start emberd</code></pre>
+    <p>In Docker, stop the container instead, and copy its volume:</p>
+    <pre><code>docker stop emberd
+(umask 077; docker run --rm --user 0 --volumes-from emberd --entrypoint tar \
+  ghcr.io/untaimed18/emberd -C / -czf - data &gt; emberd-data.tar.gz)
+docker start emberd</code></pre>
+    <p>That file holds your identity, so keep it where nobody else can read it. To go back to it, unpack it with emberd stopped, into a folder that is empty: files of a later database left beside it can damage it.</p>
   </section>
 
   <hr>
@@ -455,7 +502,7 @@ sudo -u emberd emberd ctl pause all</code></pre>
       <li><strong>&ldquo;emberd does not know this name&rdquo;</strong> means nobody has signed in by the domain you opened. Allow it once, as in <a href="#names">Using it from another computer</a>. In Docker: <code>docker exec emberd /opt/emberd/emberd ctl allow-host ember.example.com</code>.</li>
       <li><strong>Forgotten password.</strong> Stop emberd and run <code>emberd passwd</code>, as in <a href="#first-visit">The first visit</a>.</li>
       <li><strong>Low ID.</strong> Forward the ports in <a href="#ports">Ports and High ID</a>, then see the Connection Doctor in Settings &gt; Network.</li>
-      <li><strong>&ldquo;The download folder is empty, but unfinished downloads were in it&rdquo;</strong> stops emberd at the start, before anything is recorded as lost. The folder&rsquo;s drive is most likely not mounted: mount it, and restart the container if you use Docker. If you emptied the folder yourself, make a folder named <code>Temp</code> in it, which gives those downloads up.</li>
+      <li><strong>&ldquo;The download folder is empty, but unfinished downloads were in it&rdquo;</strong> stops emberd at the start, before anything is recorded as lost. The folder&rsquo;s drive is most likely not mounted: mount it, and restart the container if you use Docker. If you emptied the folder yourself, make a folder named <code>Temp</code> in it, which gives those downloads up; in Docker, <code>docker run --rm --volumes-from emberd --entrypoint mkdir ghcr.io/untaimed18/emberd /downloads/Temp</code>.</li>
       <li><strong>Downloads cannot be saved, in Docker.</strong> The download folder on the host has to be writable by user ID 1000.</li>
       <li><strong>Lost the connection to emberd</strong> on the page means emberd stopped or is restarting. The page reconnects by itself once it is back, and reloads for what it missed as soon as nothing you were doing would be lost by it.</li>
       <li><strong>Live updates are blocked,</strong> says the page, when emberd answers but its live connection never opens. A reverse proxy in between has to forward WebSocket upgrades for <code>/api/events</code>, as in <a href="#remote">the examples</a>. Until it does, emberd cannot ask you anything, and takes every question as declined.</li>

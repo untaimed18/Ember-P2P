@@ -60,14 +60,18 @@ jobs:
           fi
           version="${TAG#v}"
           echo "version=$version" >> "$GITHUB_OUTPUT"
-          if gh release view "$TAG" --json assets --jq '.assets[].name' | grep -qxF "emberd-${version}-SHA256SUMS"; then
+          # Asked on lines of their own: in a pipe under `if`, GitHub not
+          # answering looked like a release without emberd, and the run ended
+          # green with no image.
+          assets=$(gh release view "$TAG" --json assets --jq '.assets[].name')
+          if grep -qxF "emberd-${version}-SHA256SUMS" <<< "$assets"; then
             echo "packaged=true" >> "$GITHUB_OUTPUT"
           else
             echo "::notice::$TAG has no emberd packages, so there is no image to push"
             echo "packaged=false" >> "$GITHUB_OUTPUT"
           fi
-          newest=$(gh release list --exclude-drafts --exclude-pre-releases --limit 100 --json tagName --jq '.[].tagName' \
-            | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' | sort -V | tail -n 1)
+          releases=$(gh release list --exclude-drafts --exclude-pre-releases --limit 100 --json tagName --jq '.[].tagName')
+          newest=$(grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' <<< "$releases" | sort -V | tail -n 1)
           if [ "$newest" = "$TAG" ]; then
             echo "newest=true" >> "$GITHUB_OUTPUT"
           else

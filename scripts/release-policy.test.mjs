@@ -1094,6 +1094,51 @@ test("no workflow gets more than it needs, nor pastes values into a script", () 
   }
 });
 
+test("the job that signs where emberd comes from runs nothing else", () => {
+  const attest = "    needs: [build-emberd, sign-publish]\n";
+  for (const [from, to, expected] of [
+    [
+      "      attestations: write\n      contents: read\n      id-token: write\n",
+      "      attestations: write\n      contents: write\n      id-token: write\n",
+      /attest-emberd may request attestations: write and id-token: write, not attestations: write, contents: write, id-token: write/,
+    ],
+    [attest, "    needs: build-emberd\n", /attest-emberd must wait for build-emberd and sign-publish/],
+    [
+      "      - name: Record them\n",
+      "      - name: Look at them\n        run: ls emberd-out\n\n      - name: Record them\n",
+      /attest-emberd can sign in the repository's name/,
+    ],
+    [
+      "      - name: Record them\n",
+      "      - name: Checkout\n        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1\n\n      - name: Record them\n",
+      /attest-emberd can sign in the repository's name/,
+    ],
+    // The same in YAML's other spellings.
+    ...[
+      '      - "run": ls emberd-out\n\n',
+      "      - { name: Look, run: ls }\n\n",
+      "      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1\n\n",
+    ].map((step) => [
+      "      - name: Record them\n",
+      `${step}      - name: Record them\n`,
+      /attest-emberd can sign in the repository's name/,
+    ]),
+    ["  attest-emberd:\n", "  attest-something:\n", /missing attest-emberd job/],
+    [
+      "build-linux-appimage, build-emberd]\n",
+      "build-linux-appimage, build-emberd, attest-emberd]\n",
+      /sign-publish must not wait for attest-emberd/,
+    ],
+  ]) {
+    const fixture = tamperedWorkflow(from, to);
+    try {
+      assert.throws(() => verifyWorkflow({ root: fixture }), expected);
+    } finally {
+      rmSync(fixture, { recursive: true, force: true });
+    }
+  }
+});
+
 test("workflow policy rejects mutable action references", () => {
   const fixture = policyFixture();
   try {

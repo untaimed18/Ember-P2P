@@ -44,15 +44,20 @@ FROM scratch AS source
 COPY --from=build /src/src-tauri/target/release/emberd /opt/emberd/emberd
 COPY --from=web /src/build-web /opt/emberd/web
 COPY src-tauri/resources/dbip-country-lite.mmdb /opt/emberd/resources/dbip-country-lite.mmdb
+COPY LICENSE packaging/emberd/NOTICE /opt/emberd/
 
 FROM scratch AS release
 COPY --from=tarball emberd /opt/emberd/emberd
 COPY --from=tarball web /opt/emberd/web
 COPY --from=tarball resources/dbip-country-lite.mmdb /opt/emberd/resources/dbip-country-lite.mmdb
+COPY --from=tarball LICENSE NOTICE /opt/emberd/
 
 FROM ${EMBERD_FROM} AS emberd
 
-FROM debian:bookworm-slim
+# Newer than what the program is built on, which runs on this but not the other
+# way round. Not fixed to one image: a release, or the image made again for one,
+# then has Debian's latest fixes.
+FROM debian:trixie-slim
 RUN apt-get update \
  && apt-get install -y --no-install-recommends ca-certificates tini \
  && rm -rf /var/lib/apt/lists/* \

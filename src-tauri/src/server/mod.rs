@@ -964,7 +964,7 @@ fn ownership_hint() -> String {
         format!(
             "emberd runs as user {uid}, group {gid}: give them the folder (for a Docker volume, on the host: \
              sudo chown -R {uid}:{gid} <the folder you mounted>), or run emberd as the folder's owner \
-             (docker run --user)."
+             (docker run --user), who then has to own the data folder as well."
         )
     }
     #[cfg(not(unix))]
@@ -1029,8 +1029,10 @@ fn passwd(config_path: Option<&Path>, stdin: bool) -> i32 {
     // a change made beside it.
     let _lock = match take_instance_lock(&data_dir) {
         Ok(lock) => lock,
-        Err(_) => {
-            eprintln!("emberd is running on {}. Stop it, set the password, then start it again.", data_dir.display());
+        // Held by a running emberd, or not to be opened at all, as in a folder
+        // that belongs to another user: it says which.
+        Err(e) => {
+            eprintln!("emberd: the password was not changed. {e}");
             return 1;
         }
     };

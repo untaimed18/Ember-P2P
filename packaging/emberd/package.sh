@@ -26,7 +26,7 @@ if ! [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
   echo "not a version: $version" >&2
   exit 2
 fi
-for file in "$binary" "$web/index.html" "$geoip" LICENSE; do
+for file in "$binary" "$web/index.html" "$geoip" "$here/NOTICE" LICENSE; do
   if [ ! -f "$file" ]; then
     echo "$file is missing; build emberd and the web interface first, from the repository root" >&2
     exit 1
@@ -65,7 +65,7 @@ place() {
 
 name="emberd-${version}-linux-${arch}"
 place "$stage/$name"
-install -m644 "$here/emberd.toml" "$here/emberd.service" LICENSE "$stage/$name/"
+install -m644 "$here/emberd.toml" "$here/emberd.service" "$here/NOTICE" LICENSE "$stage/$name/"
 tar -C "$stage" --sort=name --owner=0 --group=0 --numeric-owner -czf "$out/$name.tar.gz" "$name"
 
 deb="$stage/deb"
@@ -75,6 +75,7 @@ ln -s /opt/emberd/emberd "$deb/usr/bin/emberd"
 install -Dm644 "$here/emberd.service" "$deb/usr/lib/systemd/system/emberd.service"
 install -Dm644 "$here/emberd.toml" "$deb/etc/emberd/emberd.toml"
 install -Dm644 LICENSE "$deb/usr/share/doc/emberd/copyright"
+install -m644 "$here/NOTICE" "$deb/usr/share/doc/emberd/NOTICE"
 install -d "$deb/DEBIAN"
 for script in postinst prerm postrm; do
   install -m755 "$here/deb/$script" "$deb/DEBIAN/$script"
