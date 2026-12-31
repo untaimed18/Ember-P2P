@@ -32,3 +32,42 @@ export function keepForReload(): void {
     }
   }
 }
+
+const holds = new Set<() => boolean>();
+
+/** Put off a reload the page would make by itself for as long as `busy` says
+ *  that something would be lost by it: an upload, edits not saved. */
+export function holdReload(busy: () => boolean): () => void {
+  holds.add(busy);
+  return () => {
+    holds.delete(busy);
+  };
+}
+
+const TYPED = 'input:not([type]), input[type="text"], input[type="search"], input[type="password"], input[type="number"], input[type="url"], textarea, [contenteditable="true"]';
+
+/** Whether something is typed where the cursor is, other than a draft that is
+ *  kept across a reload (`data-keeps-draft`). */
+function typing(): boolean {
+  const at = document.activeElement;
+  if (!at?.matches(TYPED) || at.closest('[data-keeps-draft]')) return false;
+  return 'value' in at ? !!at.value : !!at.textContent;
+}
+
+/** A window open over the page, but for emberd's own question, which it asks
+ *  again after a reload. */
+function windowOpen(): boolean {
+  return [...document.querySelectorAll('[aria-modal="true"]')].some((el) => !el.closest('.server-question'));
+}
+
+/** Whether a reload now would lose what someone is in the middle of. */
+export function reloadHeld(): boolean {
+  for (const busy of holds) {
+    try {
+      if (busy()) return true;
+    } catch (error) {
+      console.warn('Could not ask whether a reload may go ahead:', error);
+    }
+  }
+  return typeof document !== 'undefined' && typeof document.querySelectorAll === 'function' && (windowOpen() || typing());
+}

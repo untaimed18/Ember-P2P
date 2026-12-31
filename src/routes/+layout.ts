@@ -4,10 +4,10 @@
 // See: https://v2.tauri.app/start/frontend/sveltekit/ for more info
 import { browser } from '$app/environment';
 import { takePendingRestoredPrefs } from '$lib/api/backup';
-import { applyRestoredPrefs } from '$lib/backupPrefs';
+import { applyRestoredPrefs, noteRestoredHere, restoredHere } from '$lib/backupPrefs';
 import { isChatWindow } from '$lib/windowRole';
 import { isServer } from '$lib/runtime';
-import { markSignedIn, readSession, type ServerSession } from '$lib/runtime/web/session';
+import { markSignedIn, noteSignedOut, readSession, signedOutHere, type ServerSession } from '$lib/runtime/web/session';
 
 export const ssr = false;
 
@@ -46,12 +46,21 @@ export async function load(): Promise<{ serverLogin?: ServerSession; serverUnrea
       console.error('emberd did not answer the session check:', e);
       return { serverUnreachable: true };
     }
-    if (!session.authenticated) return { serverLogin: session };
+    if (!session.authenticated) {
+      if (signedOutHere()) (await import('$lib/forgetPerson')).forgetPerson();
+      return { serverLogin: session };
+    }
+    noteSignedOut(false);
     markSignedIn();
+    // Only where the restore was made: the preferences are that browser's,
+    // and are handed out once, to whichever page asks first.
+    if (!restoredHere()) return;
   }
   let prefs: Record<string, string> | null = null;
   try {
     prefs = await takePendingRestoredPrefs();
+    // Not there yet while the restore waits for the restart.
+    if (isServer && prefs) noteRestoredHere(false);
   } catch (e) {
     console.error('Failed to take the restored preferences:', e);
     return;

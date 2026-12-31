@@ -336,6 +336,15 @@ if (typeof window !== 'undefined') {
   });
 }
 
+/** Close every search and forget what was looked for, wherever it is kept. The
+ *  open tabs too: they would be written again as the page goes. */
+export function forgetSearches(): void {
+  searchTabs.set([]);
+  activeSearchTabId.set(null);
+  forgetSearchesAcrossRestart();
+  forgetSearchFilterText();
+}
+
 /** Take the text filter out of the saved search preferences and out of what
  *  the page will be shown with next: it is what was being looked for, kept
  *  only while search history is. Here rather than on the page, which is not

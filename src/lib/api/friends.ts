@@ -377,7 +377,7 @@ export async function openChatAttachment(xferId: string, reveal: boolean): Promi
 
 /** emberd: save a received file to this browser's computer. */
 export async function saveChatAttachment(xferId: string): Promise<void> {
-  saveOffered(await invoke<string>('save_chat_attachment', { xferId }));
+  await saveOffered(await invoke<string>('save_chat_attachment', { xferId }));
 }
 
 export async function openChatFilesFolder(): Promise<void> {

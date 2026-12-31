@@ -14,14 +14,19 @@ export interface ServerSession {
   /** No password is set yet: the first visit chooses one, with the code
    *  `emberd` printed to its log. */
   setup_required: boolean;
-  /** Reached over plain HTTP from another computer. */
-  unencrypted: boolean;
   min_password_chars: number;
   version: string;
 }
 
-export async function readSession(): Promise<ServerSession> {
-  const response = await fetch('/api/session', { credentials: 'same-origin', cache: 'no-store' });
+/** Whether what this page sends can be read on the way. Only the browser knows:
+ *  with a reverse proxy, or Docker, in between, emberd sees another connection
+ *  than the browser's. One to this same computer counts as safe. */
+export function connectionUnencrypted(): boolean {
+  return typeof window !== 'undefined' && !window.isSecureContext;
+}
+
+export async function readSession(signal?: AbortSignal): Promise<ServerSession> {
+  const response = await fetch('/api/session', { credentials: 'same-origin', cache: 'no-store', signal });
   if (!response.ok) {
     // Loaded only here: everything in the web runtime imports this module,
     // and the message catalog is too heavy to load for the one failure.
@@ -33,12 +38,19 @@ export async function readSession(): Promise<ServerSession> {
 
 /** What a refused login says: the coded error the backend sends. */
 async function post(path: string, body: unknown): Promise<void> {
-  const response = await fetch(path, {
-    method: 'POST',
-    credentials: 'same-origin',
-    headers: { 'content-type': 'application/json', [REQUEST_HEADER]: '1' },
-    body: JSON.stringify(body),
-  });
+  let response: Response;
+  try {
+    response = await fetch(path, {
+      method: 'POST',
+      credentials: 'same-origin',
+      headers: { 'content-type': 'application/json', [REQUEST_HEADER]: '1' },
+      body: JSON.stringify(body),
+    });
+  } catch {
+    // The browser's own words for it are English and name nothing to do.
+    const m = await import('$lib/paraglide/messages');
+    throw m.web_runtime_unreachable();
+  }
   if (response.ok) return;
   let error: unknown = null;
   try {
@@ -85,8 +97,36 @@ export function onNewSession(run: () => void): void {
   moveToNewSession = run;
 }
 
+const SIGNED_OUT_KEY = 'emberd-signed-out';
+
+/** Whether someone signed out in this browser, in any tab, since the last
+ *  sign-in. A session that only ran out is not that. */
+export function signedOutHere(): boolean {
+  try {
+    return localStorage.getItem(SIGNED_OUT_KEY) === '1';
+  } catch {
+    return false;
+  }
+}
+
+export function noteSignedOut(out: boolean): void {
+  try {
+    if (out) localStorage.setItem(SIGNED_OUT_KEY, '1');
+    else localStorage.removeItem(SIGNED_OUT_KEY);
+  } catch {
+    // Without storage nothing was kept to clear.
+  }
+}
+
 export async function logOut(): Promise<void> {
-  await post('/api/logout', {});
+  // First: another tab may reach the sign-in page before this one.
+  noteSignedOut(true);
+  try {
+    await post('/api/logout', {});
+  } catch (error) {
+    noteSignedOut(false);
+    throw error;
+  }
   location.reload();
 }
 

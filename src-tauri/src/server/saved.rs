@@ -88,6 +88,11 @@ pub(crate) async fn offer_file(path: PathBuf, name: &str) -> Result<String, Stri
     Ok(offer(Content::File(opened.0, opened.1), name))
 }
 
+/// Whether `id` names an offer, without taking it.
+pub(super) fn held(id: &str) -> bool {
+    offers().lock().get(id).is_some_and(|offer| offer.at.elapsed() < KEEP)
+}
+
 /// The offer `id` names, taken: each is sent once.
 pub(crate) fn take(id: &str) -> Option<(Content, String)> {
     let offer = offers().lock().remove(id)?;
@@ -103,6 +108,8 @@ mod tests {
     fn an_offer_is_sent_once_under_a_safe_name_and_few_are_held() {
         let id = offer(Content::Bytes(b"list".to_vec()), "../My list.emulecollection");
         assert_eq!(id.len(), 32);
+        assert!(held(&id) && held(&id), "asking does not take it");
+        assert!(!held("not an id"));
         let Some((Content::Bytes(bytes), name)) = take(&id) else {
             panic!("the offer is there");
         };

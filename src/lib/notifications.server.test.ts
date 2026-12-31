@@ -106,6 +106,18 @@ describe('emberd in the browser', () => {
     expect(FakeNotification.shown).toHaveLength(0);
   });
 
+  it('says so in a browser that shows none for an open page', async () => {
+    FakeNotification.permission = 'granted';
+    vi.stubGlobal('navigator', { userAgent: 'Mozilla/5.0 (Linux; Android 16; Pixel 9) AppleWebKit/537.36 Chrome/150.0 Mobile' });
+    expect(browserNotificationState()).toBe('unavailable');
+    await expect(askForBrowserNotifications()).resolves.toBe('unavailable');
+    expect(FakeNotification.requestPermission).not.toHaveBeenCalled();
+    vi.stubGlobal('navigator', { userAgent: 'Mozilla/5.0 (Android 16; Mobile; rv:150.0) Gecko/150.0 Firefox/150.0' });
+    expect(browserNotificationState()).toBe('granted');
+    vi.stubGlobal('Notification', undefined);
+    expect(browserNotificationState()).toBe('unavailable');
+  });
+
   it('stays quiet while the user is looking at another of its tabs', async () => {
     FakeNotification.permission = 'granted';
     appSettings.set({

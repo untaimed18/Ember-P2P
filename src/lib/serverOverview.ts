@@ -1,6 +1,6 @@
 import { invoke } from '@tauri-apps/api/core';
 import * as m from '$lib/paraglide/messages';
-import { addToast } from '$lib/stores/toast';
+import { addToastToldOnce } from '$lib/stores/toast';
 
 /** emberd's "This server" section: how it was started (`server_overview`). */
 export interface ServerOverview {
@@ -42,7 +42,7 @@ export async function noteNewVersion(wanted: () => boolean): Promise<void> {
     const overview = await readServerOverview();
     if (!overview?.new_version || !wanted()) return;
     if (!firstNoticeOf(overview.new_version, typeof localStorage === 'undefined' ? null : localStorage)) return;
-    addToast('info', m.server_new_version({ version: overview.new_version, current: overview.version }), 0);
+    addToastToldOnce('info', m.server_new_version({ version: overview.new_version, current: overview.version }));
   } catch (e) {
     console.error('Failed to ask emberd for a new version:', e);
   }

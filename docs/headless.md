@@ -280,12 +280,21 @@ into shared code fails to build there.
   and is logged, since a page that still offers it is a bug.
 - `GET /api/events` is a WebSocket carrying `{ event, payload }`. A page that
   falls behind is closed with code 4000 and reloads; one whose session ended
-  is closed with 4001 and shows the sign-in. A page whose first try at the
-  stream fails says so and reloads once it opens, at most once a minute.
-- `GET /api/media/{path}` serves the library's audio and video for the
+  is closed with 4001, asks whether this browser is still signed in, and
+  reconnects or shows the sign-in. A page whose first try at the stream fails
+  says so and reloads once it opens, at most once a minute. The reload for
+  missed events waits while a window is open, something is typed or unsaved, or
+  a file is being sent (`runtime/reloading.ts`); a notice offers it meanwhile.
+  `emberd:alive` comes every 25 seconds: a page that hears nothing for a minute
+  takes the connection for dead. One refused three times right after a good
+  session check is called blocked, by a proxy most likely.
+- `GET /api/media?path=` serves the library's audio and video for the
   player, with the desktop's `ember-media` checks.
-- `GET /api/file/{path}` is *Save to this device*: only a file in the library
-  index, opened through an approved folder, sent as an attachment.
+- `GET /api/file?path=` is *Save to this device*: only a file in the library
+  index, opened through an approved folder, sent as an attachment. The path is
+  in the query because Apache refuses an encoded slash in an address. The page
+  asks with `HEAD` first: four files at once for one session, as a browser has
+  six connections to a server and the page needs some of them.
 - `GET /api/saved/{id}` is *Save to this device* for what the library index
   does not hold: a followed feed's file (`save_feed_item`), a friend's
   attachment (`save_chat_attachment`), a file received in a room or fetched
@@ -509,7 +518,8 @@ account's DPAPI key is used as on the desktop.)
 Settings' restart (after a restore, or changing the network interface) stops
 Ember with everything saved and starts it again in the same process, by
 `exec`, so systemd and Docker see one service throughout. The page shows
-*Lost the connection to emberd*, reconnects, and reloads.
+*Lost the connection to emberd*, reconnects, and reloads once nothing would be
+lost by it.
 
 A lock file, `instance.lock` in the data folder, keeps a second `emberd`, or
 the desktop app, from opening the same data.

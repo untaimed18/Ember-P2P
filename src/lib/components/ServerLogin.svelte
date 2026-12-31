@@ -1,7 +1,7 @@
 <script lang="ts">
   import * as m from '$lib/paraglide/messages';
   import { translateError } from '$lib/i18n';
-  import { logIn, setUp, type ServerSession } from '$lib/runtime/web/session';
+  import { connectionUnencrypted, logIn, setUp, type ServerSession } from '$lib/runtime/web/session';
 
   let { session }: { session: ServerSession } = $props();
 
@@ -40,7 +40,7 @@
       <h1>{setup ? m.server_setup_title() : m.server_login_title()}</h1>
     </div>
 
-    {#if session.unencrypted}
+    {#if connectionUnencrypted()}
       <p class="warning" role="note">{m.server_unencrypted_warning()}</p>
     {/if}
 
@@ -94,18 +94,24 @@
 </main>
 
 <style>
+  /* Scrolls by itself, as the page around it does not: the first visit's form
+     is taller than a small phone. Centred by the card's margins, which, unlike
+     align-items, leave its top in reach then. */
   .server-login {
-    min-height: 100vh;
+    box-sizing: border-box;
+    height: 100vh;
+    height: 100dvh;
+    overflow-y: auto;
     display: flex;
-    align-items: center;
-    justify-content: center;
     padding: 24px;
     background: var(--bg-primary);
   }
 
   .card {
+    box-sizing: border-box;
     width: 100%;
     max-width: 380px;
+    margin: auto;
     display: flex;
     flex-direction: column;
     gap: 14px;

@@ -1,4 +1,5 @@
 import { get, writable } from 'svelte/store';
+import { onReloading } from '$lib/runtime/reloading';
 
 export interface ToastAction {
   label: string;
@@ -321,6 +322,41 @@ export function clearAllToasts() {
   const pending = [...toastExpiry.keys()];
   for (const id of pending) expire(id);
 }
+
+const KEPT_KEY = 'ember.toasts.reload.v1';
+
+const toldOnce = new Set<number>();
+
+/** A notice that stays until it is closed, across a reload the page makes by
+ *  itself too: for what the backend tells once and never again. Not for a
+ *  state that can pass, which the reloaded page finds out anew. */
+export function addToastToldOnce(type: ToastItem['type'], message: string): number {
+  const id = addToast(type, message, 0);
+  toldOnce.add(id);
+  return id;
+}
+
+onReloading(() => {
+  const kept = get(toasts)
+    .filter((t) => toldOnce.has(t.id))
+    .map(({ type, message }) => ({ type, message }));
+  if (kept.length > 0) sessionStorage.setItem(KEPT_KEY, JSON.stringify(kept));
+});
+
+function restoreKeptToasts() {
+  try {
+    if (typeof sessionStorage === 'undefined') return;
+    const raw = sessionStorage.getItem(KEPT_KEY);
+    if (!raw) return;
+    sessionStorage.removeItem(KEPT_KEY);
+    for (const { type, message } of JSON.parse(raw) as ToastItem[]) {
+      if (typeof message === 'string') addToastToldOnce(type, message);
+    }
+  } catch {
+    // Only the notices are lost.
+  }
+}
+restoreKeptToasts();
 
 export function toast(message: string) { addToast('info', message); }
 export function toastSuccess(message: string) { addToast('success', message); }

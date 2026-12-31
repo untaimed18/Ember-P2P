@@ -50,7 +50,7 @@ export async function createCollectionWithDialog(
   binary: boolean
 ): Promise<string | null> {
   if (isServer) {
-    saveOffered(await invoke<string>('create_collection_for_download', { name, author, files, binary }));
+    await saveOffered(await invoke<string>('create_collection_for_download', { name, author, files, binary }));
     return name;
   }
   return invoke('create_collection_with_dialog', { name, author, files, binary });

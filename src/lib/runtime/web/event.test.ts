@@ -112,11 +112,11 @@ describe('the event stream', () => {
     const events = await loadPage();
     const session = await import('./session');
     const heard: unknown[] = [];
-    await events.listen('news', (event) => void heard.push(event.payload));
     const say = (ws: FakeSocket, payload: unknown) =>
       ws.onmessage?.({ data: JSON.stringify({ event: 'news', payload }) });
     const before = latest();
     before.onopen?.();
+    await events.listen('news', (event) => void heard.push(event.payload));
     await session.changePassword('old', 'new');
     const after = latest();
     expect(after).not.toBe(before);
@@ -170,6 +170,160 @@ describe('the event stream', () => {
     authenticated = false;
     session.loggedOut();
     await vi.advanceTimersByTimeAsync(100);
+    expect(reload).toHaveBeenCalledTimes(1);
+  });
+
+  it('puts the reload off while something would be lost, and says so', async () => {
+    const events = await loadPage();
+    const { holdReload } = await import('../reloading');
+    let busy = true;
+    holdReload(() => busy);
+    const again = vi.fn();
+    latest().onopen?.();
+    await events.listen(events.RECONNECTED_EVENT, again);
+    const drop = async () => {
+      latest().onclose?.({ code: 1006 });
+      await vi.advanceTimersByTimeAsync(5_000);
+    };
+    await drop();
+    latest().onopen?.();
+    expect(reload).not.toHaveBeenCalled();
+    expect(get(events.reloadWaiting)).toBe(true);
+    expect(get(events.eventsConnected)).toBe(true);
+    expect(again).toHaveBeenCalledTimes(1);
+
+    // Down again meanwhile: not even once free, or the page would be gone.
+    await drop();
+    busy = false;
+    await vi.advanceTimersByTimeAsync(5_000);
+    expect(reload).not.toHaveBeenCalled();
+    latest().onopen?.();
+    expect(reload).toHaveBeenCalledTimes(1);
+  });
+
+  it('reloads by itself once what held it is done', async () => {
+    await loadPage();
+    const { holdReload } = await import('../reloading');
+    let busy = true;
+    holdReload(() => busy);
+    latest().onopen?.();
+    latest().onclose?.({ code: 1006 });
+    await vi.advanceTimersByTimeAsync(1_000);
+    latest().onopen?.();
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(reload).not.toHaveBeenCalled();
+    busy = false;
+    await vi.advanceTimersByTimeAsync(2_000);
+    expect(reload).toHaveBeenCalledTimes(1);
+  });
+
+  it('says that live updates are blocked, but not over a restart', async () => {
+    const events = await loadPage();
+    latest().onclose?.({ code: 1006 });
+    // Not reachable at all: a restart, however long.
+    vi.stubGlobal('fetch', vi.fn(async () => { throw new TypeError('Failed to fetch'); }));
+    await vi.advanceTimersByTimeAsync(30_000);
+    expect(get(events.eventsBlocked)).toBe(false);
+    vi.stubGlobal('fetch', vi.fn(async () => ({ ok: true, status: 200, json: async () => ({ authenticated }) })));
+    for (let tries = 0; tries < 2; tries++) {
+      await vi.advanceTimersByTimeAsync(5_000);
+      latest().onclose?.({ code: 1006 });
+    }
+    expect(get(events.eventsBlocked)).toBe(true);
+    await vi.advanceTimersByTimeAsync(5_000);
+    latest().onopen?.();
+    expect(get(events.eventsBlocked)).toBe(false);
+  });
+
+  it('blames no proxy for pages opened while emberd is down, and asks one at a time', async () => {
+    const events = await loadPage();
+    latest().onopen?.();
+    const down = vi.fn(async () => { throw new TypeError('Failed to fetch'); });
+    vi.stubGlobal('fetch', down);
+    latest().onclose?.({ code: 1006 });
+    for (let page = 0; page < 4; page++) await events.listen(`page ${page}`, () => {});
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(FakeSocket.made).toHaveLength(1);
+    expect(get(events.eventsBlocked)).toBe(false);
+    // After 1, 2 and 4 seconds, then every 5.
+    expect(down.mock.calls.length).toBeLessThanOrEqual(15);
+  });
+
+  it('gives up a try that nothing answers', async () => {
+    const events = await loadPage();
+    const hangs = latest();
+    await vi.advanceTimersByTimeAsync(19_000);
+    expect(hangs.closed).toBe(false);
+    await vi.advanceTimersByTimeAsync(2_100);
+    expect(hangs.closed).toBe(true);
+    expect(get(events.eventsConnected)).toBe(false);
+    expect(latest()).not.toBe(hangs);
+    latest().onopen?.();
+    expect(reload).toHaveBeenCalledTimes(1);
+  });
+
+  it('goes on asking when the session turns out to hold after all', async () => {
+    const events = await loadPage();
+    latest().onopen?.();
+    // Signed out, says the first answer; not so, say the rest.
+    const answers = [false];
+    vi.stubGlobal('fetch', vi.fn(async () => ({
+      ok: true, status: 200, json: async () => ({ authenticated: answers.shift() ?? true }),
+    })));
+    latest().onclose?.({ code: 4001 });
+    expect(get(events.eventsConnected)).toBe(false);
+    await vi.advanceTimersByTimeAsync(5_000);
+    expect(FakeSocket.made).toHaveLength(2);
+    expect(reload).not.toHaveBeenCalled();
+    latest().onopen?.();
+    expect(reload).toHaveBeenCalledTimes(1);
+  });
+
+  it('drops a stream that went silent, after a second look', async () => {
+    const events = await loadPage();
+    const first = latest();
+    first.onopen?.();
+    const alive = () => first.onmessage?.({ data: '{"event":"emberd:alive","payload":null}' });
+    for (let minute = 0; minute < 10; minute++) {
+      await vi.advanceTimersByTimeAsync(25_000);
+      alive();
+    }
+    expect(first.closed).toBe(false);
+
+    // As after a sleep: hours on the clock, then what waited is handed over.
+    vi.setSystemTime(Date.now() + 3_600_000);
+    await vi.advanceTimersByTimeAsync(10_000);
+    alive();
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(first.closed).toBe(false);
+
+    vi.setSystemTime(Date.now() + 3_600_000);
+    await vi.advanceTimersByTimeAsync(14_000);
+    expect(first.closed).toBe(true);
+    expect(get(events.eventsConnected)).toBe(false);
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(latest()).not.toBe(first);
+    latest().onopen?.();
+    expect(reload).toHaveBeenCalledTimes(1);
+  });
+
+  it('has whoever listens wait for the stream, but not for ever', async () => {
+    const events = await loadPage();
+    let listening = 0;
+    const count = () => void (listening += 1);
+    void events.listen('a', () => {}).then(count);
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(listening).toBe(0);
+    latest().onopen?.();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(listening).toBe(1);
+
+    const slow = await loadPage();
+    void slow.listen('a', () => {}).then(count);
+    await vi.advanceTimersByTimeAsync(3_000);
+    expect(listening).toBe(2);
+    // Open at last: what the page read meanwhile may be out of date.
+    latest().onopen?.();
     expect(reload).toHaveBeenCalledTimes(1);
   });
 

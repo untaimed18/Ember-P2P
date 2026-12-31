@@ -21,11 +21,16 @@ async function healthy(): Promise<boolean> {
 }
 
 export async function relaunch(): Promise<void> {
-  const response = await fetch('/api/restart', {
-    method: 'POST',
-    credentials: 'same-origin',
-    headers: { [REQUEST_HEADER]: '1' },
-  });
+  let response: Response;
+  try {
+    response = await fetch('/api/restart', {
+      method: 'POST',
+      credentials: 'same-origin',
+      headers: { [REQUEST_HEADER]: '1' },
+    });
+  } catch {
+    throw new Error(m.web_runtime_unreachable());
+  }
   if (!response.ok) throw new Error(m.web_runtime_bad_status({ status: response.status }));
   const started = Date.now();
   // First the old process going away, then the new one answering.

@@ -5,6 +5,7 @@
   import { onMount } from 'svelte';
   import { invoke } from '@tauri-apps/api/core';
   import { listen } from '@tauri-apps/api/event';
+  import { RECONNECTED_EVENT } from '$lib/runtime/web/event';
   import ConfirmDialog from './ConfirmDialog.svelte';
 
   interface Question {
@@ -61,15 +62,20 @@
         }
         settle(event.payload);
       }),
+      listen(RECONNECTED_EVENT, () => readWaiting(true)),
     ];
     // Asked before this page was listening, as across a reload: emberd
-    // still waits on them.
-    void Promise.all(stops)
-      .then(() => invoke<Question[]>('pending_confirms'))
-      .then((waiting) => {
-        for (const question of waiting) ask(question);
-      })
-      .catch((e) => console.error('Failed to read emberd questions:', e));
+    // still waits on them. Back after a gap without a reload, those closed
+    // meanwhile go too.
+    function readWaiting(replace: boolean) {
+      void invoke<Question[]>('pending_confirms')
+        .then((waiting) => {
+          if (replace) questions = questions.filter((q) => waiting.some((w) => w.id === q.id));
+          for (const question of waiting) ask(question);
+        })
+        .catch((e) => console.error('Failed to read emberd questions:', e));
+    }
+    void Promise.all(stops).then(() => readWaiting(false)).catch(() => {});
     return () => {
       for (const stop of stops) void stop.then((fn) => fn()).catch(() => {});
     };
@@ -78,18 +84,30 @@
 
 {#if current}
   {#key current.id}
-    <ConfirmDialog
-      open
-      title={current.title}
-      message={current.message}
-      confirmLabel={current.ok}
-      cancelLabel={current.cancel}
-      danger={!current.info}
-      focusCancel={!current.info}
-      isolateMessage
-      onconfirm={() => answer(true)}
-      oncancel={() => answer(false)}
-      ondismiss={() => answer(false)}
-    />
+    <!-- It can open under the hands of someone typing, for what somebody else
+         did: no button has the focus, and no key says yes. -->
+    <div class="server-question">
+      <ConfirmDialog
+        open
+        title={current.title}
+        message={current.message}
+        confirmLabel={current.ok}
+        cancelLabel={current.cancel}
+        danger={!current.info}
+        focusDialog
+        confirmByKey={false}
+        isolateMessage
+        onconfirm={() => answer(true)}
+        oncancel={() => answer(false)}
+        ondismiss={() => answer(false)}
+      />
+    </div>
   {/key}
 {/if}
+
+<style>
+  /* Over whatever window is open: emberd takes no answer as "no". */
+  .server-question :global(.confirm-overlay) {
+    z-index: 10010;
+  }
+</style>

@@ -816,6 +816,9 @@
           </button>
         {/if}
       </div>
+      {#if isServer}
+        {@render serverFolderForm()}
+      {/if}
       <ul class="stats">
         {#if preview.known_files > 0}
           <li><span class="stat-value">{preview.known_files}</span><span class="stat-label">{m.emule_import_stat_files()}</span></li>

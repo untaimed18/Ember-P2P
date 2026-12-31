@@ -302,21 +302,29 @@ export async function notify(
   }
 }
 
-/** Whether this browser shows emberd's notifications: `unsupported` where
- *  it cannot, which is any page not served over HTTPS or from localhost. */
-export type BrowserNotificationState = 'granted' | 'denied' | 'default' | 'unsupported';
+/** Whether this browser shows emberd's notifications: `unsupported` where a
+ *  page may not, which is any not served over HTTPS or from localhost, and
+ *  `unavailable` in a browser that has none for an open page. */
+export type BrowserNotificationState = 'granted' | 'denied' | 'default' | 'unsupported' | 'unavailable';
+
+/** Chrome on Android, and those made from it, ask for permission and then
+ *  refuse to show one. */
+function refusesPageNotifications(): boolean {
+  const agent = typeof navigator === 'undefined' ? '' : (navigator.userAgent ?? '');
+  return /Android/i.test(agent) && /Chrome\//i.test(agent);
+}
 
 export function browserNotificationState(): BrowserNotificationState {
-  if (typeof window === 'undefined' || !window.isSecureContext || typeof Notification === 'undefined') {
-    return 'unsupported';
-  }
+  if (typeof window === 'undefined' || !window.isSecureContext) return 'unsupported';
+  if (typeof Notification === 'undefined' || refusesPageNotifications()) return 'unavailable';
   return Notification.permission;
 }
 
 /** Ask the browser to allow them. Call it from a click: browsers ask for
  *  nothing else. */
 export async function askForBrowserNotifications(): Promise<BrowserNotificationState> {
-  if (browserNotificationState() === 'unsupported') return 'unsupported';
+  const state = browserNotificationState();
+  if (state === 'unsupported' || state === 'unavailable') return state;
   try {
     return await Notification.requestPermission();
   } catch {

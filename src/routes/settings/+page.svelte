@@ -97,7 +97,7 @@
   } from '$lib/api/backup';
   import { checkBackupPassphrase } from '$lib/backupPassphrase';
   import { settingsTextMatcher } from '$lib/settingsFilter';
-  import { collectBackupPrefs, SEARCH_HISTORY_STORAGE_KEY } from '$lib/backupPrefs';
+  import { collectBackupPrefs, noteRestoredHere, SEARCH_HISTORY_STORAGE_KEY } from '$lib/backupPrefs';
   import { lastBackupAt, noteBackupMade } from '$lib/backupReminder';
   import { CHAT_DISAPPEAR_CHOICES, disappearLabel } from '$lib/chatDisappear';
   import { AUTO_AWAY_CHOICES } from '$lib/friendSettings';
@@ -193,6 +193,7 @@
   import { binIsRecycleBin } from '$lib/platform';
   import { changePassword, logOut } from '$lib/runtime/web/session';
   import { readServerOverview, type ServerOverview } from '$lib/serverOverview';
+  import { holdReload, isReloading } from '$lib/runtime/reloading';
   import { askForBrowserNotifications, browserNotificationState } from '$lib/notifications';
 
   const appVersion = import.meta.env.VITE_APP_VERSION;
@@ -673,6 +674,7 @@
     backupBusy = true;
     try {
       await discardPendingRestore();
+      if (isServer) noteRestoredHere(false);
       pendingRestore = null;
       restoreStaged = null;
       showBackupMsg(m.settings_backup_pending_discarded(), 'success');
@@ -762,9 +764,10 @@
     backupBusy = true;
     showBackupMsg(m.server_backup_uploading(), 'progress');
     try {
-      await uploadBackupFile(file);
-      restoreSource = file.name;
-      restorePreview = null;
+      if (await uploadBackupFile(file)) {
+        restoreSource = file.name;
+        restorePreview = null;
+      }
       backupMessage = null;
     } catch (e) {
       showBackupMsg(translateError(e, m.settings_backup_restore_failed()), 'error');
@@ -841,6 +844,7 @@
     showBackupMsg(m.settings_backup_restoring(), 'progress');
     try {
       restoreStaged = await importBackup(restorePassphrase, restoreWebPassword);
+      if (isServer) noteRestoredHere(true);
       resetLocalRestoreFields();
       backupMessage = null;
       // Import already succeeded. Clearing the picker mutex must not reuse
@@ -1616,8 +1620,21 @@
     // `beforeNavigate` hook below, which is the path a desktop user actually
     // takes (the sidebar navigates with `goto`).
     const handleBeforeUnload = (e: BeforeUnloadEvent) => {
-      if (hasUnsavedChanges && !discardConfirmed) e.preventDefault();
+      // Not over a reload of Ember's own: refused, the page stayed as it was,
+      // disconnected or signed out for good.
+      if (hasUnsavedChanges && !discardConfirmed && !isReloading()) e.preventDefault();
     };
+    const releaseReload = holdReload(
+      () =>
+        !discardConfirmed &&
+        (hasUnsavedChanges ||
+          backupBusy ||
+          passwordBusy ||
+          // A backup sent already, which can be gigabytes, would have to be
+          // sent again. Not the current password: browsers fill that in.
+          restoreSource !== null ||
+          [newPassword, backupPassphrase, restorePassphrase].some((typed) => typed !== '')),
+    );
     window.addEventListener('beforeunload', handleBeforeUnload);
     window.addEventListener('keydown', handleFindKey);
     return () => {
@@ -1626,6 +1643,7 @@
       unlistenRuntimeStatus?.();
       unlistenSettingsChanged?.();
       window.removeEventListener('beforeunload', handleBeforeUnload);
+      releaseReload();
       for (const id of activeTimers) clearTimeout(id);
     };
   });
@@ -3193,7 +3211,7 @@
 <div class="page-header sticky-header">
   <div>
     <h2>{m.settings_title()}</h2>
-    <p class="page-subtitle">{m.settings_page_subtitle()}</p>
+    <p class="page-subtitle">{isServer ? m.server_settings_subtitle() : m.settings_page_subtitle()}</p>
   </div>
   <div class="header-actions">
     <!-- Always present: a live region added together with its text is often
@@ -3879,7 +3897,13 @@
               <div class="field">
                 <span class="field-label">{m.server_settings_web_address()}</span>
                 <span class="hint server-path">{overview.web_address}</span>
-                <span class="hint">{overview.https ? m.server_settings_https() : m.server_settings_plain_http()}</span>
+                <span class="hint">
+                  {overview.https
+                    ? m.server_settings_https()
+                    : typeof location !== 'undefined' && location.protocol === 'https:'
+                      ? m.server_settings_https_proxy()
+                      : m.server_settings_plain_http()}
+                </span>
               </div>
               <div class="field">
                 <span class="field-label">{m.server_settings_config_file()}</span>
@@ -3958,7 +3982,9 @@
                       ? m.server_notifications_denied()
                       : browserNotify === 'unsupported'
                         ? m.server_notifications_unsupported()
-                        : m.server_notifications_default()}
+                        : browserNotify === 'unavailable'
+                          ? m.server_notifications_unavailable()
+                          : m.server_notifications_default()}
                 </span>
                 {#if browserNotify === 'default'}
                   <div class="action-row">
@@ -4309,6 +4335,9 @@
             {/if}
           </div>
 
+          <!-- emberd has no preview for it to serve; kept while it is on, as a
+               profile from the desktop app can bring it, to turn it off. -->
+          {#if !isServer || $appSettings?.preview_priority_all || settings.preview_priority_all}
           <div class="settings-group">
             <h4 class="subsection-title">{m.settings_group_preview()}</h4>
             <div class="field toggle-row">
@@ -4340,6 +4369,7 @@
             </div>
             {/if}
           </div>
+          {/if}
 
           <div class="settings-group">
             <h4 class="subsection-title">{m.settings_group_history()}</h4>

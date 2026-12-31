@@ -4,6 +4,9 @@
   import { resolveMediaAssetPath } from '$lib/api/sharing';
   import * as m from '$lib/paraglide/messages';
   import { translateError } from '$lib/i18n';
+  import { isServer } from '$lib/runtime';
+
+  const cannotPlay = () => (isServer ? m.server_media_playback_error() : m.library_media_playback_error());
 
   let {
     path,
@@ -88,7 +91,7 @@
         }
       } catch (e: unknown) {
         if (cancelled) return;
-        loadError = translateError(e, m.library_media_playback_error());
+        loadError = translateError(e, cannotPlay());
         src = '';
       }
     })();
@@ -157,7 +160,7 @@
       }).catch((e: unknown) => {
         const name = e instanceof DOMException ? e.name : '';
         if (name === 'AbortError' || name === 'NotAllowedError') return;
-        loadError = m.library_media_playback_error();
+        loadError = cannotPlay();
       });
     };
 
@@ -173,7 +176,7 @@
   function onMediaError() {
     // Ignore spurious errors from clearing src during teardown / path changes.
     if (!src) return;
-    loadError = m.library_media_playback_error();
+    loadError = cannotPlay();
   }
 </script>
 

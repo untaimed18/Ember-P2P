@@ -424,7 +424,17 @@
 body {
   overflow: hidden;
   height: 100vh;
+  /* What shows on a phone, whose browser bars cover part of the first. */
+  height: 100dvh;
   width: 100vw;
+}
+
+/* Where a long press opens a row's menu (runtime/web/longPress.ts), it must
+   not select the row's text as well. */
+.long-press-menus :is(tbody tr, [data-long-press]) {
+  -webkit-touch-callout: none;
+  -webkit-user-select: none;
+  user-select: none;
 }
 
 /* WebView2 draws from `scrollbar-color` and ignores the `::-webkit-scrollbar`
@@ -1668,8 +1678,8 @@ button.icon-close:active:not(:disabled) {
   border: 1px solid var(--border);
   border-radius: var(--radius-lg);
   padding: 24px;
-  min-width: 340px;
-  max-width: 450px;
+  min-width: min(340px, calc(100vw - 32px));
+  max-width: min(450px, calc(100vw - 32px));
   overflow: hidden;
   box-shadow:
     inset 0 1px 0 var(--surface-highlight),

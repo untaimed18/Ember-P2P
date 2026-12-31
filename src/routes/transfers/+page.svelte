@@ -8621,12 +8621,14 @@
       {#if !isServer}
         <button class="ctx-item" role="menuitem" disabled={!canPreview(ctxTransfer)} title={canPreview(ctxTransfer) ? undefined : m.transfers_preview_not_ready()} onclick={() => ctxAction('preview')}>{m.transfers_preview()}</button>
       {/if}
-      <button
-        class="ctx-item"
-        role="menuitemcheckbox"
-        aria-checked={!!ctxTransfer.preview_priority}
-        onclick={() => ctxAction('toggle_preview_prio')}
-      >{m.transfers_ctx_preview_priority()}</button>
+      {#if !isServer || ctxTransfer.preview_priority}
+        <button
+          class="ctx-item"
+          role="menuitemcheckbox"
+          aria-checked={!!ctxTransfer.preview_priority}
+          onclick={() => ctxAction('toggle_preview_prio')}
+        >{m.transfers_ctx_preview_priority()}</button>
+      {/if}
       {#if isArchive(ctxTransfer)}
         <button class="ctx-item" role="menuitem" disabled={recoveringIds.has(ctxTransfer.id)} onclick={() => ctxAction('recover_archive')}>
           {recoveringIds.has(ctxTransfer.id) ? m.transfers_ctx_recovering() : m.transfers_ctx_recover_archive()}

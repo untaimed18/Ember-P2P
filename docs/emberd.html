@@ -302,12 +302,18 @@ sudo find /srv/emberd/downloads/Downloads -type d -exec chmod g+s {} +</code></p
     proxy_request_buffering off;
 }</code></pre>
     <p><code>$http_host</code> rather than <code>$host</code>, which drops the port: on any port but 443 every request would be refused as coming from another site. <code>X-Forwarded-Proto</code> lets emberd mark its login cookie secure. <code>client_max_body_size 0</code> lifts nginx&rsquo;s 1&nbsp;MB limit, which would refuse a backup to restore or a file to send.</p>
-    <p>For Apache, use <code>ProxyPreserveHost On</code> and proxy WebSocket upgrades for <code>/api/events</code> too.</p>
+    <p>For Apache 2.4.47 or later, with the modules <code>proxy</code>, <code>proxy_http</code> and <code>headers</code> on (<code>sudo a2enmod proxy proxy_http headers</code>), inside the <code>&lt;VirtualHost *:443&gt;</code> that has your certificate:</p>
+    <pre><code>ProxyPreserveHost On
+RequestHeader set X-Forwarded-Proto "https"
+ProxyPass "/" "http://127.0.0.1:4711/" upgrade=websocket
+ProxyPassReverse "/" "http://127.0.0.1:4711/"
+LimitRequestBody 0</code></pre>
+    <p><code>upgrade=websocket</code> is what lets live updates through. <code>LimitRequestBody 0</code> lifts Apache&rsquo;s limit of 1&nbsp;GB for a file you send.</p>
     <p id="names">emberd remembers the public names you sign in by, such as your proxy&rsquo;s domain, and after the first sign-in refuses any other, so a website cannot reach it through a name of its own. If you signed in by an IP address first and set up the domain later, allow the domain once with <code>sudo -u emberd emberd ctl allow-host ember.example.com</code>, or list every public name you use in <code>web.hosts</code> and restart emberd. IP addresses and local names such as <code>nas</code> or <code>nas.local</code> always work.</p>
     <div class="callout-warn callout">
       <p><strong>Plain HTTP over a network sends your password unencrypted.</strong> It still works, as many home setups need, but emberd warns in its log at every start and its sign-in page says so. Use HTTPS, a reverse proxy, or a VPN such as WireGuard or Tailscale to reach your home network, before you open the web interface to anything you do not trust. Never forward port 4711 from the internet to plain HTTP.</p>
     </div>
-    <p>Browser notifications need HTTPS or <code>localhost</code> too: with either, turn them on in Settings and the browser shows Ember&rsquo;s notifications while the page is open.</p>
+    <p>Browser notifications need HTTPS or <code>localhost</code> too: with either, turn them on in Settings and the browser shows Ember&rsquo;s notifications while the page is open. Chrome on Android and Safari on an iPhone show none for an open page; Settings says so there.</p>
   </section>
 
   <hr>
@@ -333,7 +339,7 @@ sudo find /srv/emberd/downloads/Downloads -type d -exec chmod g+s {} +</code></p
 
   <section id="web-interface">
     <h2>The web interface</h2>
-    <p>The pages are the desktop app&rsquo;s, so the <a href="guide.html">Ember Guide</a> covers everything on them: search, transfers, the Library, friends, channels, feeds and Settings. A sign-in lasts 30 days in that browser. Settings &gt; <em>This server</em> signs a browser out, or changes the password, which signs out every other browser. Making or restoring a backup asks for the password again.</p>
+    <p>The pages are the desktop app&rsquo;s, so the <a href="guide.html">Ember Guide</a> covers everything on them: search, transfers, the Library, friends, channels, feeds and Settings. A sign-in lasts 30 days in that browser. Settings &gt; <em>This server</em> signs a browser out and clears its searches and open chats from it, or changes the password, which signs out every other browser. Making or restoring a backup asks for the password again.</p>
 
     <h3 id="differences">What works differently</h3>
     <ul>
@@ -451,7 +457,8 @@ sudo -u emberd emberd ctl pause all</code></pre>
       <li><strong>Low ID.</strong> Forward the ports in <a href="#ports">Ports and High ID</a>, then see the Connection Doctor in Settings &gt; Network.</li>
       <li><strong>&ldquo;The download folder is empty, but unfinished downloads were in it&rdquo;</strong> stops emberd at the start, before anything is recorded as lost. The folder&rsquo;s drive is most likely not mounted: mount it, and restart the container if you use Docker. If you emptied the folder yourself, make a folder named <code>Temp</code> in it, which gives those downloads up.</li>
       <li><strong>Downloads cannot be saved, in Docker.</strong> The download folder on the host has to be writable by user ID 1000.</li>
-      <li><strong>Lost the connection to emberd</strong> on the page means emberd stopped or is restarting. The page reconnects by itself once it is back.</li>
+      <li><strong>Lost the connection to emberd</strong> on the page means emberd stopped or is restarting. The page reconnects by itself once it is back, and reloads for what it missed as soon as nothing you were doing would be lost by it.</li>
+      <li><strong>Live updates are blocked,</strong> says the page, when emberd answers but its live connection never opens. A reverse proxy in between has to forward WebSocket upgrades for <code>/api/events</code>, as in <a href="#remote">the examples</a>. Until it does, emberd cannot ask you anything, and takes every question as declined.</li>
     </ul>
   </section>
 

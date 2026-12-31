@@ -5417,6 +5417,7 @@
         {/if}
         <textarea
           class="conv-input"
+          data-keeps-draft
           bind:value={inputText}
           bind:this={chatInputEl}
           onkeydown={handleKeydown}

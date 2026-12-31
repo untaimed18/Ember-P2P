@@ -1,6 +1,6 @@
 //! `emberd`'s web interface: the web UI's files, the login, the commands
 //! (`POST /api/invoke/{command}`), the events (`GET /api/events`, a
-//! WebSocket) and the library's media (`GET /api/media/{path}`).
+//! WebSocket) and the library's media (`GET /api/media?path=`).
 //!
 //! Every route but the files, the health check and the login pages needs a
 //! session cookie or a token. A request that changes anything also has to
@@ -51,8 +51,6 @@ pub struct Web {
     /// scripts.
     csp: HeaderValue,
     tls: bool,
-    /// Served over plain HTTP to more than this computer.
-    exposed_plain: bool,
     /// The names it answers to, if the config says (`web.hosts`); else they
     /// are learned ([`admit_names`]).
     hosts: Option<Vec<String>>,
@@ -61,6 +59,7 @@ pub struct Web {
     names_noted: parking_lot::Mutex<std::collections::HashSet<(String, bool)>>,
     /// Turns at checking a password; see [`PASSWORD_WORK`].
     password_work: Arc<tokio::sync::Semaphore>,
+    saves: Saves,
 }
 
 /// Password checks at once. Argon2 takes a moment and 19 MiB each time, so a
@@ -142,6 +141,8 @@ const HEADER_WAIT: Duration = Duration::from_secs(30);
 /// How often the event stream pings the page: inside the minute a reverse
 /// proxy lets a quiet socket live.
 const EVENT_PING: Duration = Duration::from_secs(25);
+/// What the page hears with each (`runtime/web/event.ts`).
+const ALIVE: &str = r#"{"event":"emberd:alive","payload":null}"#;
 const TLS_WAIT: Duration = Duration::from_secs(15);
 /// How long a client may take none of an answer before its connection goes, or
 /// ones that stop reading would hold every slot. Any progress starts it over,
@@ -317,10 +318,10 @@ impl Web {
             commands,
             csp: content_security_policy(&config.web_root),
             tls: config.tls.is_some(),
-            exposed_plain: config.tls.is_none() && !config.loopback_only(),
             hosts: config.hosts.clone(),
             names_noted: parking_lot::Mutex::default(),
             password_work: Arc::new(tokio::sync::Semaphore::new(PASSWORD_WORK)),
+            saves: Saves::default(),
         }
     }
 }
@@ -346,8 +347,8 @@ pub fn router(web: Shared, web_root: &Path) -> Router {
         .route("/api/host", post(allow_host))
         .route("/api/invoke/{command}", post(invoke))
         .route("/api/events", get(events))
-        .route("/api/media/{*path}", get(media))
-        .route("/api/file/{*path}", get(download))
+        .route("/api/media", get(media))
+        .route("/api/file", get(download))
         .route("/api/saved/{id}", get(saved))
         .route("/api/backup", post(upload_backup))
         .route("/api/upload", post(upload))
@@ -743,12 +744,10 @@ fn refusal(refusal: Refusal) -> Response {
             "That is not the setup code; emberd prints it in its log",
         ),
         Refusal::Wait(wait) => {
-            let mut response = refuse(
-                StatusCode::TOO_MANY_REQUESTS,
-                "server_login_wait",
-                "Too many wrong tries; wait a little and try again",
-            );
-            let secs = wait.as_secs().max(1).to_string();
+            // Rounded up: a second early would be refused again.
+            let secs = (wait.as_secs() + u64::from(wait.subsec_nanos() > 0)).to_string();
+            let error = crate::commands::errors::coded_ctx("server_login_wait", "Too many wrong tries; wait and try again", &secs);
+            let mut response = (StatusCode::TOO_MANY_REQUESTS, Json(json!({ "error": error }))).into_response();
             if let Ok(value) = HeaderValue::from_str(&secs) {
                 response.headers_mut().insert(header::RETRY_AFTER, value);
             }
@@ -778,7 +777,6 @@ async fn session(State(web): State<Shared>, headers: HeaderMap) -> Json<Value> {
     Json(json!({
         "authenticated": authenticated,
         "setup_required": !web.auth.password_set(),
-        "unencrypted": web.exposed_plain,
         "min_password_chars": super::auth::MIN_PASSWORD_CHARS,
         "version": env!("CARGO_PKG_VERSION"),
     }))
@@ -1087,9 +1085,13 @@ async fn stream_events(
     loop {
         tokio::select! {
             _ = ping.tick() => {
-                let sent = tokio::time::timeout(EVENT_PING, socket.send(Message::Ping(Vec::new().into()))).await;
-                if !matches!(sent, Ok(Ok(()))) {
-                    return;
+                // The page is not told of a ping, so it hears this as well: a
+                // connection dead since the computer slept looks open to it.
+                for sign in [Message::Ping(Vec::new().into()), Message::Text(ALIVE.into())] {
+                    let sent = tokio::time::timeout(EVENT_PING, socket.send(sign)).await;
+                    if !matches!(sent, Ok(Ok(()))) {
+                        return;
+                    }
                 }
             }
             event = receiver.recv() => match event {
@@ -1126,10 +1128,20 @@ async fn stream_events(
     }
 }
 
+/// The library file a request names in `?path=`, still percent-encoded. Not in
+/// the address itself: Apache refuses one with an encoded slash unless told
+/// otherwise, and other proxies decode it. Not read as a form either, in which
+/// `+` is a space.
+fn asked_path(uri: &Uri) -> &str {
+    uri.query()
+        .and_then(|query| query.split('&').find_map(|pair| pair.strip_prefix("path=")))
+        .unwrap_or_default()
+}
+
 /// A library file for the browser's player, with the checks the desktop's
 /// `ember-media` protocol makes (`commands::sharing::serve_media_request`).
 async fn media(State(web): State<Shared>, uri: Uri, headers: HeaderMap) -> Response {
-    let encoded = uri.path().strip_prefix("/api/media/").unwrap_or_default().to_string();
+    let encoded = asked_path(&uri).to_string();
     let range = headers.get(header::RANGE).and_then(|v| v.to_str().ok()).map(str::to_string);
     let served = crate::commands::sharing::serve_media_request(web.app.clone(), encoded, range).await;
     let (parts, body) = served.into_parts();
@@ -1137,20 +1149,99 @@ async fn media(State(web): State<Shared>, uri: Uri, headers: HeaderMap) -> Respo
 }
 
 /// A library file, saved to the browser's computer: "Save to this device".
-async fn download(State(web): State<Shared>, uri: Uri) -> Response {
-    let encoded = uri.path().strip_prefix("/api/file/").unwrap_or_default();
-    let Some((file, length, name)) = crate::commands::sharing::open_library_file_for_download(&web.app, encoded).await
+async fn download(
+    State(web): State<Shared>,
+    method: Method,
+    axum::Extension(caller): axum::Extension<Caller>,
+    uri: Uri,
+) -> Response {
+    let Some((file, length, name)) =
+        crate::commands::sharing::open_library_file_for_download(&web.app, asked_path(&uri)).await
     else {
         return refuse(StatusCode::NOT_FOUND, "server_file_unavailable", "That file is not in the Library");
     };
-    saved_file(file, length, &name)
+    if method == Method::HEAD {
+        if web.saves.full(&caller) {
+            return saves_busy();
+        }
+        return saved_file(file, length, &name, None);
+    }
+    saved_file(file, length, &name, web.saves.start(&caller))
+}
+
+/// Files one browser saves at once. Browsers open six connections to a server
+/// and no more: with each of them saving a large file, the page itself waited
+/// until one was done. Told when it asks (`HEAD`) and not when it saves, where
+/// a refusal would be a broken download in the browser's own list.
+const MAX_SAVES: usize = 4;
+
+/// The files each session is saving, by the hash of its token.
+#[derive(Clone, Default)]
+struct Saves(Arc<parking_lot::Mutex<HashMap<[u8; 32], usize>>>);
+
+/// One of them, until it is sent or given up.
+struct Saving {
+    saves: Saves,
+    session: [u8; 32],
+}
+
+impl Saves {
+    fn key(caller: &Caller) -> Option<[u8; 32]> {
+        match caller {
+            Caller::Session(token) => Some(Sha256::digest(token.as_bytes()).into()),
+            Caller::Token => None,
+        }
+    }
+
+    fn full(&self, caller: &Caller) -> bool {
+        Self::key(caller).is_some_and(|session| self.0.lock().get(&session).is_some_and(|count| *count >= MAX_SAVES))
+    }
+
+    fn start(&self, caller: &Caller) -> Option<Saving> {
+        let session = Self::key(caller)?;
+        *self.0.lock().entry(session).or_insert(0) += 1;
+        Some(Saving { saves: self.clone(), session })
+    }
+}
+
+impl Drop for Saving {
+    fn drop(&mut self) {
+        let mut held = self.saves.0.lock();
+        if let Some(count) = held.get_mut(&self.session) {
+            *count -= 1;
+            if *count == 0 {
+                held.remove(&self.session);
+            }
+        }
+    }
+}
+
+fn saves_busy() -> Response {
+    refuse(StatusCode::TOO_MANY_REQUESTS, "server_saves_busy", "Four files are being saved already; wait for one to finish")
 }
 
 /// What a command left for the browser to save (`super::saved`), sent once.
-async fn saved(uri: Uri) -> Response {
+async fn saved(
+    State(web): State<Shared>,
+    method: Method,
+    axum::Extension(caller): axum::Extension<Caller>,
+    uri: Uri,
+) -> Response {
     let id = uri.path().strip_prefix("/api/saved/").unwrap_or_default();
+    if method == Method::HEAD {
+        // Only asked about: the page asks before it has the browser save.
+        return if !super::saved::held(id) {
+            refuse(StatusCode::NOT_FOUND, "server_file_unavailable", "Save it again")
+        } else if web.saves.full(&caller) {
+            saves_busy()
+        } else {
+            StatusCode::OK.into_response()
+        };
+    }
     match super::saved::take(id) {
-        Some((super::saved::Content::File(file, length), name)) => saved_file(file, length, &name),
+        Some((super::saved::Content::File(file, length), name)) => {
+            saved_file(file, length, &name, web.saves.start(&caller))
+        }
         Some((super::saved::Content::Bytes(bytes), name)) => {
             let length = bytes.len() as u64;
             let mut response = Response::new(Body::from(bytes));
@@ -1170,12 +1261,13 @@ fn attachment_headers(headers: &mut HeaderMap, length: u64, name: &str) {
     }
 }
 
-/// A file for the browser to save as `name`, read as it is sent.
-fn saved_file(file: std::fs::File, length: u64, name: &str) -> Response {
-    let sending = Some(tokio::fs::File::from_std(file));
+/// A file for the browser to save as `name`, read as it is sent, and counted
+/// as `saving` until then.
+fn saved_file(file: std::fs::File, length: u64, name: &str, saving: Option<Saving>) -> Response {
+    let sending = Some((tokio::fs::File::from_std(file), saving));
     let chunks = futures::stream::unfold(sending, |mut sending| async move {
         use tokio::io::AsyncReadExt as _;
-        let file = sending.as_mut()?;
+        let (file, _) = sending.as_mut()?;
         let mut buffer = vec![0u8; 256 * 1024];
         match file.read(&mut buffer).await {
             Ok(0) => None,
@@ -1607,6 +1699,37 @@ mod tests {
         let address = first.local_addr().unwrap();
         let _listening = first.listen(1).unwrap();
         assert!(bind(address).is_err());
+    }
+
+    /// Four files at once, a fifth once one is sent or given up, and nobody
+    /// else held up by it.
+    #[tokio::test]
+    async fn a_browser_saves_four_files_at_once() {
+        let saves = Saves::default();
+        let (ours, theirs) = (Caller::Session("a".into()), Caller::Session("b".into()));
+        let dir = std::env::temp_dir().join(format!("emberd-saves-{:016x}", rand::random::<u64>()));
+        std::fs::write(&dir, b"some bytes").unwrap();
+        let save = || saved_file(std::fs::File::open(&dir).unwrap(), 10, "a", saves.start(&ours));
+        let mut running: Vec<Response> = (0..MAX_SAVES).map(|_| save()).collect();
+        assert!(saves.full(&ours) && !saves.full(&theirs) && !saves.full(&Caller::Token));
+        let sent = axum::body::to_bytes(running.pop().unwrap().into_body(), 64).await.unwrap();
+        assert_eq!(&sent[..], b"some bytes");
+        assert!(!saves.full(&ours), "one was sent");
+        running.push(save());
+        assert!(saves.full(&ours));
+        drop(running);
+        assert!(saves.0.lock().is_empty(), "given up");
+        let _ = std::fs::remove_file(dir);
+    }
+
+    /// The path arrives as the page encoded it, whatever is in it.
+    #[test]
+    fn a_library_file_is_named_in_the_query() {
+        let decoded = |uri: &str| crate::commands::sharing::percent_decode_path(asked_path(&uri.parse().unwrap())).unwrap();
+        assert_eq!(decoded("/api/file?path=%2Fsrv%2Fa%2Bb%20c%25%26%3D%C3%A9.mkv"), "/srv/a+b c%&=é.mkv");
+        assert_eq!(decoded("/api/media?v=2&path=D%3A%5Cx+y.mp3&z=1"), "D:\\x+y.mp3", "a plus is a plus");
+        assert_eq!(decoded("/api/file"), "");
+        assert_eq!(decoded("/api/file?apath=x"), "");
     }
 
     #[test]

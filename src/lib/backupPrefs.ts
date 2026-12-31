@@ -42,6 +42,26 @@ export const BACKED_UP_STORAGE_KEYS = [
 
 export const SEARCH_HISTORY_STORAGE_KEY = 'search-recent-queries-v1';
 
+const RESTORED_HERE_KEY = 'emberd-restored-here';
+
+/** emberd: whether the restore it is to apply was made in this browser. */
+export function restoredHere(): boolean {
+  try {
+    return localStorage.getItem(RESTORED_HERE_KEY) === '1';
+  } catch {
+    return false;
+  }
+}
+
+export function noteRestoredHere(here: boolean): void {
+  try {
+    if (here) localStorage.setItem(RESTORED_HERE_KEY, '1');
+    else localStorage.removeItem(RESTORED_HERE_KEY);
+  } catch {
+    // Without storage there are no preferences to put back either.
+  }
+}
+
 type StorageLike = Pick<Storage, 'getItem' | 'setItem' | 'removeItem'>;
 
 /**

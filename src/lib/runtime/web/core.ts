@@ -54,5 +54,5 @@ export class Channel<T> {
 /** A library file for the browser's player, served with the same checks as
  *  the desktop's `ember-media` protocol. */
 export function convertFileSrc(path: string, _protocol?: string): string {
-  return `/api/media/${encodeURIComponent(path)}`;
+  return `/api/media?path=${encodeURIComponent(path)}`;
 }

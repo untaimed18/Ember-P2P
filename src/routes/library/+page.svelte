@@ -138,6 +138,7 @@
   import { openChannelFilesFolder } from '$lib/api/channels';
   import { openFeedFilesFolder } from '$lib/api/feeds';
   import { isServer } from '$lib/runtime';
+  import { holdReload } from '$lib/runtime/reloading';
   import { saveToThisComputer } from '$lib/runtime/web/files';
   import { binIsRecycleBin } from '$lib/platform';
   import { inertBackground, inertDuringOutro, menuKeydown, trapTabKey } from '$lib/a11y';
@@ -1141,6 +1142,7 @@
     !commentLoading && !!selectedHash &&
     (ourRating !== commentBaselineRating || ourComment !== commentBaselineText),
   );
+  $effect(() => holdReload(() => commentDirty));
   let confirmDiscardComment = $state(false);
   let pendingSelectPath: string | null = null;
   let pendingReveal = false;
@@ -6307,6 +6309,7 @@
           class:child={!row.isShare}
           class:active={isActive}
           style="--depth: {row.depth}"
+          data-long-press
           onclick={() => selectFolder(folder)}
           oncontextmenu={(e) => onFolderCtx(e, folder, row.isShare)}
         >
@@ -6721,7 +6724,7 @@
           <line x1="10" y1="15" x2="14" y2="15"></line>
         </svg>
         <p class="empty-title">{m.library_empty_no_shared()}</p>
-        <p class="empty-sub">{m.library_empty_no_shared_sub()}</p>
+        <p class="empty-sub">{isServer ? m.server_library_empty_sub() : m.library_empty_no_shared_sub()}</p>
         <button type="button" class="empty-action" onclick={handleAddFolder}>{m.library_add_folder()}</button>
       </div>
     {:else if sortedFiles.length === 0 && scanning}
@@ -6800,9 +6803,7 @@
           <button class="tb-btn" disabled={bulkBusy || checkedTaggableCount === 0} onclick={() => bulkEmberTag(true)} title={checkedTaggableCount === 0 ? m.library_bulk_need_hashed() : m.library_bulk_tag_title()}>{m.library_bulk_tag()}</button>
         {/if}
         <button class="tb-btn" disabled={checkedHashedCount === 0} onclick={bulkCopyLinks} title={checkedHashedCount === 0 ? m.library_bulk_need_hashed() : m.library_bulk_copy_links_title()}>{m.library_copy_links()}</button>
-        {#if !isServer}
-          <button class="tb-btn" onclick={openCreateDialogFromSelection} title={m.library_bulk_new_collection_title()}>{m.library_bulk_new_collection()}</button>
-        {/if}
+        <button class="tb-btn" onclick={openCreateDialogFromSelection} title={m.library_bulk_new_collection_title()}>{m.library_bulk_new_collection()}</button>
         <span class="bulk-spacer"></span>
         {#if bulkProgress}
           <span class="bulk-progress" role="status">
@@ -6877,7 +6878,7 @@
 
       <div class="drawer-actions">
         {#if inAppPlayerKind}
-          <button class="drawer-action-btn" onclick={() => { const f = selectedFile; if (f) void openSharedFileExternally(f.path); }} title={m.library_open_externally_title()}>
+          <button class="drawer-action-btn" onclick={() => { const f = selectedFile; if (f) void openSharedFileExternally(f.path); }} title={isServer ? undefined : m.library_open_externally_title()}>
             <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" width="13" height="13">
               <path d="M9 3h4v4"/>
               <path d="M13 3L7 9"/>

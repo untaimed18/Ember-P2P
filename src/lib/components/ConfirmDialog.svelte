@@ -42,6 +42,9 @@
     // Focus the dialog itself rather than either button, for a prompt whose
     // Cancel is as permanent as its Confirm. Escape still dismisses.
     focusDialog = false,
+    // Whether Ctrl+Enter confirms. Not for a prompt that can open while
+    // someone is typing, in chat for one, where that sends.
+    confirmByKey = true,
   }: {
     open?: boolean;
     title?: string;
@@ -51,6 +54,7 @@
     danger?: boolean;
     focusCancel?: boolean;
     focusDialog?: boolean;
+    confirmByKey?: boolean;
     isolateMessage?: boolean;
     alert?: boolean;
     onconfirm?: () => void;
@@ -117,7 +121,7 @@
       handleDismiss();
       return;
     }
-    if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') {
+    if (confirmByKey && (e.ctrlKey || e.metaKey) && e.key === 'Enter') {
       e.preventDefault();
       e.stopPropagation();
       handleConfirm();

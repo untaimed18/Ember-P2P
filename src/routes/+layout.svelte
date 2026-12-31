@@ -65,7 +65,7 @@
     getSecurityPolicyState,
   } from '$lib/api/security';
   import {
-    addActionToast, addToast, clearAllToasts, flushToastActions, onPendingUndoChange, reloadAfterToastActions,
+    addActionToast, addToast, addToastToldOnce, clearAllToasts, flushToastActions, onPendingUndoChange, reloadAfterToastActions,
     setToastMessage, toast as toastInfo, toastError, toastSuccess, toastWarning, toasts, toastsFor,
   } from '$lib/stores/toast';
   const channelToasts = toastsFor('channels');
@@ -93,7 +93,8 @@
   import { noteUiActivity, startStallDetector } from '$lib/uiStall';
   import { isServer } from '$lib/runtime';
   import { noteNewVersion } from '$lib/serverOverview';
-  import { eventsConnected } from '$lib/runtime/web/event';
+  import { isAppleTouch, startLongPressMenus } from '$lib/runtime/web/longPress';
+  import { eventsBlocked, eventsConnected, reloadForMissed, reloadWaiting } from '$lib/runtime/web/event';
   import ServerLogin from '$lib/components/ServerLogin.svelte';
   import ServerConfirm from '$lib/components/ServerConfirm.svelte';
 
@@ -533,11 +534,26 @@
     takePendingRecoveryNotices()
       .then(({ config_backup, database_backup }) => {
         if (!mounted) return;
-        if (config_backup) addToast('warning', m.layout_config_corrupt_backup({ path: config_backup }), 0);
-        if (database_backup) addToast('warning', m.layout_db_corrupt_backup({ path: database_backup }), 0);
+        if (config_backup) addToastToldOnce('warning', m.layout_config_corrupt_backup({ path: config_backup }));
+        if (database_backup) addToastToldOnce('warning', m.layout_db_corrupt_backup({ path: database_backup }));
       })
       .catch((e) => console.error('Failed to consume the recovery notices:', e));
     if (isServer) void noteNewVersion(() => mounted);
+    const stopLongPress = isServer && isAppleTouch(navigator) ? startLongPressMenus() : () => {};
+    // Connected again while something was open or typed: the reload for what
+    // was missed waits for it, or for this button.
+    const offerReload = () => {
+      const run = () => {
+        // Down again meanwhile: the browser's error page would take the place
+        // of what the reload was put off for.
+        if (get(eventsConnected)) reloadForMissed();
+        else offerReload();
+      };
+      addActionToast('info', m.server_reload_waiting(), { label: m.server_reload_now(), run }, () => {}, 0);
+    };
+    const stopReloadNotice = reloadWaiting.subscribe((waiting) => {
+      if (waiting) offerReload();
+    });
 
     // Rooms this identity owns, found on the network again after a restore
     // or from Settings, and put back on this device.
@@ -565,7 +581,11 @@
       takePendingKnownMetNotice()
         .then((notice) => {
           if (mounted && notice) {
-            toastWarning(notice.reset ? m.layout_known_met_reset() : m.layout_known_met_unreadable());
+            const says = notice.reset ? m.layout_known_met_reset() : m.layout_known_met_unreadable();
+            // On a server the first page to open may be days later, and not
+            // looked at within seconds.
+            if (isServer) addToastToldOnce('warning', says);
+            else toastWarning(says);
           }
         })
         .catch((e) => console.error('Failed to consume the known-met latch:', e));
@@ -597,13 +617,13 @@
     // network — the default six seconds is not long enough to read it.
     takePendingEmberDefaultOnNotice()
       .then((pending) => {
-        if (mounted && pending) addToast('warning', m.layout_ember_default_on(), 0);
+        if (mounted && pending) addToastToldOnce('warning', m.layout_ember_default_on());
       })
       .catch((e) => console.error('Failed to consume the ember-default-on latch:', e));
 
     takePendingRestoreFailedNotice()
       .then((pending) => {
-        if (mounted && pending) addToast('warning', m.layout_restore_failed(), 0);
+        if (mounted && pending) addToastToldOnce('warning', m.layout_restore_failed());
       })
       .catch((e) => console.error('Failed to consume the restore-failed latch:', e));
 
@@ -611,19 +631,19 @@
     // in is already gone, so this is the only place they learn it did not land.
     takePendingRestoreExpiredNotice()
       .then((expired) => {
-        if (mounted && expired) addToast('warning', m.layout_restore_expired(), 0);
+        if (mounted && expired) addToastToldOnce('warning', m.layout_restore_expired());
       })
       .catch((e) => console.error('Failed to consume the restore-expired latch:', e));
 
     // Sticky: downloads now land somewhere the user did not choose.
     takePendingRestoreDownloadFolderNotice()
       .then((path) => {
-        if (mounted && path) addToast('warning', m.layout_restore_download_folder_replaced({ path }), 0);
+        if (mounted && path) addToastToldOnce('warning', m.layout_restore_download_folder_replaced({ path }));
       })
       .catch((e) => console.error('Failed to consume the restore download-folder latch:', e));
     takePendingRestoreCompletedFolderNotice()
       .then((path) => {
-        if (mounted && path) addToast('warning', m.layout_restore_completed_folder_cleared({ path }), 0);
+        if (mounted && path) addToastToldOnce('warning', m.layout_restore_completed_folder_cleared({ path }));
       })
       .catch((e) => console.error('Failed to consume the restore finished-folder latch:', e));
 
@@ -1063,6 +1083,8 @@
       if (unlistenSilentUpdate) unlistenSilentUpdate();
       if (unlistenFinishAction) unlistenFinishAction();
       stopActivityReporting();
+      stopReloadNotice();
+      stopLongPress();
       if (stopPoll) stopPoll();
       if (stopTransferPoll) stopTransferPoll();
       stopStallDetector();
@@ -1202,7 +1224,9 @@
 {#if isServer}
   <ServerConfirm />
   {#if !$eventsConnected}
-    <div class="server-reconnecting" role="status">{m.server_reconnecting()}</div>
+    <div class="server-reconnecting" role="status">
+      {$eventsBlocked ? m.server_events_blocked() : m.server_reconnecting()}
+    </div>
   {/if}
 {:else}
   <CloseAppDialog
@@ -1301,8 +1325,11 @@
     left: 50%;
     transform: translateX(-50%);
     z-index: 9000;
+    box-sizing: border-box;
+    width: max-content;
+    max-width: min(640px, calc(100vw - 32px));
     padding: 8px 16px;
-    border-radius: var(--radius-pill);
+    border-radius: var(--radius-lg);
     background: var(--warning);
     color: var(--on-warning);
     font-size: var(--font-size-sm);
@@ -1329,8 +1356,10 @@
 
   .app-shell {
     display: flex;
-    height: 100dvh;
+    /* The second is what shows on a phone, whose browser bars cover the rest
+       of the first; where it is not known the first stands. */
     height: 100vh;
+    height: 100dvh;
     width: 100vw;
     overflow: hidden;
   }

@@ -1,7 +1,7 @@
 import { invoke } from '@tauri-apps/api/core';
 import * as m from '$lib/paraglide/messages';
 import { isServer } from '$lib/runtime';
-import { saveOffered, uploadFile } from '$lib/runtime/web/files';
+import { MAX_BACKUP_BYTES, saveOffered, uploadFile } from '$lib/runtime/web/files';
 
 export interface BackupSummary {
   path: string;
@@ -66,7 +66,7 @@ export async function exportBackup(
 ): Promise<BackupSummary | null> {
   if (isServer) {
     const summary = await invoke<BackupSummary>('export_backup_for_download', { passphrase, webviewPrefs, webPassword });
-    if (summary.saved_id) saveOffered(summary.saved_id);
+    if (summary.saved_id) await saveOffered(summary.saved_id);
     return summary;
   }
   return invoke('export_backup', {
@@ -78,9 +78,9 @@ export async function exportBackup(
 }
 
 /** emberd: send a backup from the browser's computer, chosen for restore as
- *  {@link pickBackupFile} chooses one. */
-export async function uploadBackupFile(file: File): Promise<void> {
-  await uploadFile('/api/backup', file);
+ *  {@link pickBackupFile} chooses one. False when the user cancelled it. */
+export async function uploadBackupFile(file: File): Promise<boolean> {
+  return (await uploadFile('/api/backup', file, MAX_BACKUP_BYTES)) !== null;
 }
 
 /** The window preferences a restore applied at this launch brought back, once. */

@@ -735,7 +735,7 @@ export async function openChannelFilesFolder(): Promise<void> {
 /** emberd: save a file received in a room, or fetched from its library, to
  *  this browser's computer. */
 export async function saveChannelTransfer(xferId: string): Promise<void> {
-  saveOffered(await invoke<string>('save_channel_transfer', { xferId }));
+  await saveOffered(await invoke<string>('save_channel_transfer', { xferId }));
 }
 
 /** emberd: take a received file off the room's list; it stays on the server. */
